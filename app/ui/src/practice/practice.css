@@ -872,3 +872,41 @@
     transition: stroke-dasharray 0.8s ease-out;
   }
 }
+
+/* Duets (D-287): which singer, and two lanes one above the other for both. */
+.practice__singers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0 0 0.4rem;
+}
+
+.practice__singers-label {
+  color: var(--muted);
+}
+
+.practice__lane--two {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.practice__half {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.practice__half-label {
+  position: absolute;
+  z-index: 2;
+  top: 4px;
+  right: 8px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 0.8rem;
+  color: var(--muted);
+  background: rgb(0 0 0 / 45%);
+  pointer-events: none;
+}

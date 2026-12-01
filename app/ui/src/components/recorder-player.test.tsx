@@ -252,7 +252,10 @@ describe("Recorder: songs recorded separately", () => {
       hideRow(/Slow River/);
       // Nothing left to do in the session: it waits, folded, under Finished sessions.
       await until(() => !!q(".rec-sessions__finished"));
-      expect(q(".rec-sessions__finished summary")!.textContent).toBe("Finished sessions (1): every song made into a karaoke song or hidden");
+      expect(q(".rec-sessions__finished summary")!.textContent).toBe("Finished sessions (1): every song made into a karaoke song or hidden · safe to delete");
+      // D-284: a finished session says it is safe to delete, and one button clears them all.
+      expect(q(".rec-sessions__finished .note")!.textContent).toContain("Safe to delete");
+      expect(button("Delete all finished recordings")).toBeTruthy();
       expect(q(".rec-sessions__finished")!.hasAttribute("open")).toBe(false);
       expect(q(".rec-sessions > ul.rec-sessions__list")!.children.length).toBe(0);
       // Remembered: the screen opened again still has them hidden.
@@ -298,16 +301,17 @@ describe("Recorder: songs recorded separately", () => {
   it("Delete asks first (Cancel keeps it), then removes the session from the list", async () => {
     await open();
     await until(() => qa(".rec-session").length === 1);
-    button("Delete")!.click();
+    button("Delete recording")!.click();
     await until(() => !!q(".confirm__cancel"));
     expect(text()).toMatch(/cannot be undone/);
-    expect(text()).toMatch(/stay in your Library/);
+    expect(text()).toMatch(/never removes a karaoke song/);
     q<HTMLButtonElement>(".confirm__cancel")!.click();
     await until(() => !q(".confirm__cancel"));
     expect(qa(".rec-session").length).toBe(1);
-    button("Delete")!.click();
-    await until(() => !!button("Delete for good"));
-    button("Delete for good")!.click();
+    button("Delete recording")!.click();
+    await until(() => !!button("Delete the recording"));
+    expect(document.body.textContent).toContain("deleting a recording never removes a karaoke song and the guide vocals keep working");
+    button("Delete the recording")!.click();
     await until(() => qa(".rec-session").length === 0);
   });
 });

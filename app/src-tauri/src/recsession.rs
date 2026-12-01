@@ -129,6 +129,21 @@ pub struct SessionView {
     pub song_count: u32,
     pub songs: Vec<SongView>,
     pub excluded: Vec<PartView>,
+    /// Space the session folder takes on disk (every file in it, sub-folders included):
+    /// what deleting it frees. Karaoke songs made from it are separate files in Library.
+    pub bytes: u64,
+}
+
+/// Total size of the files under `dir` (sub-folders included; links not followed).
+fn folder_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => folder_bytes(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
 }
 
 struct RunState {
@@ -751,6 +766,7 @@ impl Inner {
             song_count,
             songs,
             excluded,
+            bytes: folder_bytes(dir),
         })
     }
 

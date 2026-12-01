@@ -2269,3 +2269,58 @@ button.title-strip:hover {
   gap: 0.4rem;
   margin-top: 0.4rem;
 }
+
+/* "Up next" and playlists in the Library (D-288). */
+.song-queue {
+  margin: 0 0 0.8rem;
+  padding: 0.4rem 0.8rem;
+  border: 1px solid var(--line, rgb(255 255 255 / 15%));
+  border-radius: 8px;
+}
+
+.song-queue summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.song-queue__list,
+.song-queue__playlists {
+  margin: 0.5rem 0;
+  padding-left: 1.4rem;
+}
+
+.song-queue__item,
+.song-queue__playlist {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.2rem 0;
+}
+
+.song-queue__playlists {
+  list-style: none;
+  padding-left: 0;
+}
+
+.song-queue__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.song-queue__item--missing .song-queue__name {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.song-queue__actions {
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.lyrics-choice__search {
+  margin: 0.3rem 0;
+}

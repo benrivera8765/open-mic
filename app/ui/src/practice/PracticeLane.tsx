@@ -46,6 +46,8 @@ export interface PracticeLaneProps {
   colors: { sung: string; upcoming: string; marker: string };
   /** Note bar colour (ui.look.lane_bars); the stylesheet's --lane-bar when absent. */
   barColor?: string;
+  /** Duets (D-287): 1 or 2 shows that singer only; absent or 3, everyone. */
+  singer?: number;
 }
 
 declare global {
@@ -145,8 +147,8 @@ export function PracticeLane(props: PracticeLaneProps) {
       return scratch.measureText(text).width;
     };
     const scale = Math.min(size.winW / 1440, size.winH / 900);
-    return layoutLane(guide, lyrics, duration, { width: size.w, height: size.h, pianoSide, words, scale, dpr: size.dpr }, measure, lyricsOffsetS);
-  }, [guide, lyrics, lyricsOffsetS, duration, size.w, size.h, size.dpr, size.winW, size.winH, pianoSide, words, style, fontEpoch]);
+    return layoutLane(guide, lyrics, duration, { width: size.w, height: size.h, pianoSide, words, scale, dpr: size.dpr, singer: props.singer }, measure, lyricsOffsetS);
+  }, [guide, lyrics, lyricsOffsetS, duration, size.w, size.h, size.dpr, size.winW, size.winH, pianoSide, words, style, fontEpoch, props.singer]);
 
   useEffect(() => {
     const canvas = canvasRef.current;

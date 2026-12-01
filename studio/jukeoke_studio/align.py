@@ -1051,8 +1051,10 @@ def align_with_log_probs(lp: np.ndarray, levels_db: np.ndarray, lyrics: Lyrics, 
                 "chars": chars,
             })
         if words_json:
-            out_lines.append({"start": words_json[0]["start"], "end": words_json[-1]["end"],
-                              "words": words_json})
+            out_line = {"start": words_json[0]["start"], "end": words_json[-1]["end"], "words": words_json}
+            if getattr(line, "singer", None) in (1, 2, 3):
+                out_line["singer"] = line.singer  # D-287
+            out_lines.append(out_line)
     _enforce_order(out_lines)
     # Hard anchors are exact: line start = anchor time.
     for a in hard:

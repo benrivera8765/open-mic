@@ -196,7 +196,7 @@ describe("deleting songs, jukebox look (skin on)", () => {
     expect(boxes.every((b) => b.getAttribute("role") === "checkbox" && b.getAttribute("aria-checked") === "false")).toBe(true);
     expect(qa(".jk-strip-lamp")).toHaveLength(6);
     expect(qa(".library__trash")).toHaveLength(0);
-    expect(q(".library__select-count")!.textContent).toBe("Tick the songs to delete");
+    expect(q(".library__select-count")!.textContent).toBe("Tick songs to queue or delete");
     expect(q<HTMLButtonElement>(".library__delete-ticked")!.disabled).toBe(true);
     // Damaged files can be ticked too.
     expect(strip(/interrupted copy/)!.querySelector<HTMLButtonElement>(".jk-strip")!.disabled).toBe(false);
@@ -243,7 +243,7 @@ describe("deleting songs, jukebox look (skin on)", () => {
     expect(q(".library__select-count")!.textContent).toBe("4 selected");
     q<HTMLButtonElement>(".library__select-all")!.click();
     await wait();
-    expect(q(".library__select-count")!.textContent).toBe("Tick the songs to delete");
+    expect(q(".library__select-count")!.textContent).toBe("Tick songs to queue or delete");
     press("Escape");
     await until(() => !q(".library__select-bar"));
     expect(qa(".jk-strip").every((b) => b.getAttribute("role") !== "checkbox")).toBe(true);

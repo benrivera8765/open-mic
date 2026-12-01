@@ -462,6 +462,10 @@ export interface AppSettings {
     colors: { sung: string; upcoming: string; marker: string };
     library_sort: LibrarySort;
     fullscreen_stage: boolean;
+    /** Songs to sing next, in order (song ids, D-288). */
+    queue?: string[];
+    /** Saved playlists (D-288). */
+    playlists?: { name: string; songs: string[] }[];
     /** Jukebox customisation; absent from a settings file written before it existed (read with lookOf()). */
     look?: LookSettings;
   };
@@ -666,6 +670,8 @@ export interface RecordingSession {
   song_count: number;
   songs: RecordedSong[];
   excluded: ExcludedPart[];
+  /** Space the session folder takes (D-284): what deleting it frees. */
+  bytes?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -941,6 +947,8 @@ export interface PracticeState {
   take: { running: boolean; started_s: number; covered: number; graded: number; total: number; overall: number | null; seeks: number; key_changes: number } | null;
   excluded: ExcludedSpan[];
   last_result: PracticeResult | null;
+  /** Whose part is shown and graded in a duet (D-287): 1, 2 or 3 (both). */
+  singer?: number;
 }
 
 export interface PracticeStartOptions {
@@ -962,6 +970,8 @@ export interface PracticeGuideNote {
   glide_in: number;
   /** [line, word] of the effective lyrics. */
   word: [number, number] | null;
+  /** Who sings it (D-287): 1, 2 or 3 (both). Absent from older builds: everyone's. */
+  singer?: number;
 }
 
 export interface PracticeGuide {
@@ -977,6 +987,8 @@ export interface PracticeGuide {
   curve: { hop_s: number; t0_s: number; midi: number[] } | null;
   /** Rows of the breakdown (lyric lines, else phrases). */
   lines: { line: number; start: number; end: number }[];
+  /** 2 when two singers share the lead (D-287); absent or 1 otherwise. */
+  singers?: number;
 }
 
 /** `practice://live` (about 60 per second while the input runs). */

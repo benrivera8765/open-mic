@@ -1898,6 +1898,7 @@ dependencies = [
  "crc32fast",
  "jk-format",
  "jk-pitch",
+ "realfft",
  "serde_json",
  "sha2 0.11.0",
 ]

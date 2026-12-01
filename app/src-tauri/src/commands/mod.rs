@@ -90,6 +90,7 @@ macro_rules! all_commands {
             $crate::commands::recorder_sessions_list,
             $crate::commands::recorder_session_split,
             $crate::commands::recorder_session_delete,
+            $crate::commands::recorder_recording_delete,
             $crate::commands::recorder_preview,
             $crate::commands::recorder_preview_stop,
             // studio

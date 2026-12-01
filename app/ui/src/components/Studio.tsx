@@ -519,6 +519,38 @@ function JobLyrics({ job }: { job: StudioJob }) {
   );
 }
 
+/**
+ * The queue (D-285): while songs are still waiting or being made, finished ones
+ * (done or cancelled) fold away behind "Show finished songs (n)"; they are listed only
+ * when nothing else is queued. Failed songs always stay in view.
+ */
+export function QueueList({ queue }: { queue: StudioJob[] }) {
+  const [showFinished, setShowFinished] = useState(false);
+  const busy = queue.some((j) => j.state === "queued" || j.state === "running");
+  const isFinished = (j: StudioJob) => j.state === "done" || j.state === "cancelled";
+  const finished = queue.filter(isFinished).length;
+  const shown = busy && !showFinished ? queue.filter((j) => !isFinished(j)) : queue;
+  return (
+    <>
+      {busy && finished > 0 && (
+        <div class="row studio__queue-toolbar">
+          <span class="hint">
+            {finished} finished song{finished === 1 ? "" : "s"} {showFinished ? "shown" : "hidden while the others are made"}
+          </span>
+          <button type="button" class="button button--small studio__show-finished" aria-pressed={showFinished} onClick={() => setShowFinished(!showFinished)}>
+            {showFinished ? "Hide finished songs" : `Show finished songs (${finished})`}
+          </button>
+        </div>
+      )}
+      <ul class="studio__jobs">
+        {shown.map((j) => (
+          <Job key={j.job_id} job={j} />
+        ))}
+      </ul>
+    </>
+  );
+}
+
 export function Job({ job }: { job: StudioJob & { stage_progress?: number } }) {
   // WO2: an app core that makes practice data adds its own last stage, "guide"
   // (STUDIO_PROTOCOL 12; the job carries `guide`).
@@ -629,11 +661,7 @@ export function Studio() {
         {(studio?.queue.length ?? 0) === 0 ? (
           <p>Nothing queued. Songs are made one at a time; you can leave them running.</p>
         ) : (
-          <ul class="studio__jobs">
-            {studio!.queue.map((j) => (
-              <Job key={j.job_id} job={j} />
-            ))}
-          </ul>
+          <QueueList queue={studio!.queue} />
         )}
       </Section>
     </div>

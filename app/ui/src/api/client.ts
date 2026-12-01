@@ -159,6 +159,8 @@ export interface Api {
   recorderSessionsList?(): Promise<{ sessions: RecordingSession[] }>;
   recorderSessionSplit?(folder: string): Promise<RecordingSession>;
   recorderSessionDelete?(folder: string): Promise<void>;
+  /** Deletes one recording made with Record (D-284). */
+  recorderRecordingDelete?(path: string): Promise<void>;
   /** Plays part of a recording natively (never in the web view). */
   recorderPreview?(path: string, startS: number, maxS: number): Promise<void>;
   recorderPreviewStop?(): Promise<void>;
@@ -198,7 +200,7 @@ export interface Api {
   practiceSuspendInput?(suspended: boolean): Promise<void>;
   practiceFinish?(): Promise<{ result: PracticeResult | null }>;
   practiceAgain?(): Promise<PracticeState>;
-  practiceSongSet?(songId: string, changes: { octave?: { mode: OctaveMode; shift?: number }; strictness?: Strictness | null }): Promise<PracticeState>;
+  practiceSongSet?(songId: string, changes: { octave?: { mode: OctaveMode; shift?: number }; strictness?: Strictness | null; singer?: number }): Promise<PracticeState>;
   practiceExclude?(songId: string, span: ExcludedSpan, excluded: boolean): Promise<{ excluded: ExcludedSpan[] }>;
   practiceHistory?(songId: string): Promise<PracticeHistory>;
   practiceLatencySet?(manualMs: number, deviceId?: string | null): Promise<{ manual_ms: number }>;
@@ -307,6 +309,7 @@ export class TauriApi implements Api {
   recorderSessionsList = () => call<{ sessions: RecordingSession[] }>("recorder_sessions_list");
   recorderSessionSplit = (folder: string) => call<RecordingSession>("recorder_session_split", { folder });
   recorderSessionDelete = (folder: string) => call<void>("recorder_session_delete", { folder });
+  recorderRecordingDelete = (path: string) => call<void>("recorder_recording_delete", { path });
   recorderPreview = (path: string, start_s: number, max_s: number) => call<void>("recorder_preview", { path, start_s, max_s });
   recorderPreviewStop = () => call<void>("recorder_preview_stop");
   recorderRequestPermission = () => call<void>("recorder_request_permission");
@@ -349,7 +352,7 @@ export class TauriApi implements Api {
   practiceSuspendInput = (suspended: boolean) => call<void>("practice_suspend_input", { suspended });
   practiceFinish = () => call<{ result: PracticeResult | null }>("practice_finish");
   practiceAgain = () => call<PracticeState>("practice_again");
-  practiceSongSet = (song_id: string, changes: { octave?: { mode: OctaveMode; shift?: number }; strictness?: Strictness | null }) =>
+  practiceSongSet = (song_id: string, changes: { octave?: { mode: OctaveMode; shift?: number }; strictness?: Strictness | null; singer?: number }) =>
     call<PracticeState>("practice_song_set", { song_id, changes });
   practiceExclude = (song_id: string, span: ExcludedSpan, excluded: boolean) =>
     call<{ excluded: ExcludedSpan[] }>("practice_exclude", { song_id, span, excluded });

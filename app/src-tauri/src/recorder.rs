@@ -416,6 +416,33 @@ impl RecorderCtl {
         Ok(())
     }
 
+    /// `recorder_recording_delete(path)` (addition, D-284): deletes one recording made with
+    /// Record (a `.wav` directly in the Recordings folder) for good. Never the one being
+    /// recorded, nothing inside a session folder (sessions are deleted whole), nothing
+    /// outside Recordings. Karaoke songs made from it are separate files and stay.
+    pub fn recording_delete(&self, path: &str) -> ApiResult<()> {
+        let inner = &self.inner;
+        let p = inner.inside_recordings(path)?;
+        let (Ok(full), Ok(root)) = (p.canonicalize(), inner.dir.canonicalize()) else {
+            return Err(ApiError::new("not_found", "That recording could not be found."));
+        };
+        let wav = full.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+        if full.parent() != Some(root.as_path()) || !wav {
+            return Err(ApiError::bad_request("Only a recording made with Record can be deleted here."));
+        }
+        if let Phase::Recording(a) = &*lock(&inner.phase)
+            && a.path.canonicalize().is_ok_and(|now| now == full)
+        {
+            return Err(ApiError::new("busy", "That recording is still being made. Stop it first."));
+        }
+        if lock(&inner.preview).as_ref().is_some_and(|(pp, _)| pp == path) {
+            self.preview_stop();
+        }
+        std::fs::remove_file(&full).map_err(|e| ApiError::io("the recording", &e))?;
+        crate::applog::info(&format!("recorder: deleted recording {}", full.display()));
+        Ok(())
+    }
+
     /// `recorder_preview_stop()`.
     pub fn preview_stop(&self) {
         let inner = &self.inner;

@@ -40,7 +40,10 @@ pub const METHOD: &str = "jk-pitch pyin+notes";
 /// 0.3.0 (owner, 2026-11-23): notes are put in the octave the voice's spectrum and the
 /// melody round them agree on, before the checks (`choose_octaves`); the curve under a
 /// moved note moves with it.
-pub const VERSION: &str = "0.3.0";
+///
+/// 0.4.0 (owner, 2026-12-01): the same notes; the guide also says when two singers share
+/// the lead (jk-guide singers.rs, D-287), so every song's guide is rebuilt once to look.
+pub const VERSION: &str = "0.4.0";
 
 /// Tunables. [`GuideConfig::default`] is what songs use; the benchmark documents why.
 #[derive(Clone, Debug, Serialize)]

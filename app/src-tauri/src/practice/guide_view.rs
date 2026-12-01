@@ -25,6 +25,10 @@ pub struct SessionGuide {
     pub score: ScoreGuide,
     pub song_key: Option<Key>,
     pub duration_s: f64,
+    /// 1, or 2 when two singers share the lead (D-287).
+    pub singers: u8,
+    /// Per note: 1 = the first singer's, 2 = the second's, 3 = both (or no lyric line).
+    pub note_singer: Vec<u8>,
 }
 
 /// `PracticeGuide.range`.
@@ -46,6 +50,8 @@ pub struct NoteView {
     pub graded: bool,
     pub glide_in: f64,
     pub word: Option<(usize, usize)>,
+    /// 1, 2 or 3 (both), D-287.
+    pub singer: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -81,6 +87,8 @@ pub struct PracticeGuideView {
     pub spans: Vec<SpanView>,
     pub curve: Option<CurveView>,
     pub lines: Vec<LineView>,
+    /// 1, or 2 when two singers share the lead (D-287).
+    pub singers: u8,
 }
 
 fn r3(x: f64) -> f64 {
@@ -139,6 +147,9 @@ impl SessionGuide {
             _ => (ScoreGuide::phrases(&notes), LineBasis::Phrases),
         };
         let duration_s = song.manifest().duration();
+        // Who sings each note (D-287): its lyric line's singer; a note on no line is both's.
+        let (singers, line_mask) = jk_guide::singers::line_masks(&doc, lyrics.as_ref());
+        let note_singer: Vec<u8> = doc.notes.iter().map(|n| n.word.as_ref().and_then(|w| line_mask.get(w.0).copied()).unwrap_or(3)).collect();
         let score = ScoreGuide {
             notes,
             low_confidence: doc.low_confidence,
@@ -156,7 +167,18 @@ impl SessionGuide {
             status,
             score,
             duration_s,
+            singers,
+            note_singer,
         }
+    }
+
+    /// Spans of the notes the chosen singer (1, 2 or 3 = both) does not sing: left out of
+    /// the grade like the singer's own exclusions (D-287). None for one singer or both.
+    pub fn other_singer_spans(&self, singer: u8) -> Vec<(f64, f64)> {
+        if self.singers < 2 || singer == 3 {
+            return Vec::new();
+        }
+        self.doc.notes.iter().zip(&self.note_singer).filter(|(_, m)| **m & singer == 0).map(|(n, _)| (n.start, n.end)).collect()
     }
 
     /// The guide's tuning offset readers use (cents).
@@ -195,6 +217,7 @@ impl SessionGuide {
                 graded: self.graded(i, excluded),
                 glide_in: r3(n.glide_in),
                 word: n.word.as_ref().map(|w| (w.0, w.1)),
+                singer: self.note_singer.get(i).copied().unwrap_or(3),
             })
             .collect();
         let curve = self.curve.as_ref().and_then(|c| {
@@ -217,6 +240,7 @@ impl SessionGuide {
             spans: self.doc.spans.iter().map(|s| SpanView { start: r3(s.start), end: r3(s.end), kind: s.kind.clone() }).collect(),
             curve,
             lines: self.score.lines.iter().map(|l| LineView { line: l.line, start: r3(l.start), end: r3(l.end) }).collect(),
+            singers: self.singers,
         }
     }
 }

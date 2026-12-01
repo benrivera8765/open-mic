@@ -663,7 +663,7 @@ export class MockPractice {
     return JSON.parse(JSON.stringify(g)) as PracticeGuide;
   }
 
-  songSet(songId: string, changes: { octave?: { mode: OctaveMode; shift?: number }; strictness?: Strictness | null }): PracticeState {
+  songSet(songId: string, changes: { octave?: { mode: OctaveMode; shift?: number }; strictness?: Strictness | null; singer?: number }): PracticeState {
     const slot = this.slot(songId);
     if (changes.octave) {
       slot.octave = { mode: changes.octave.mode, shift: changes.octave.mode === "strict" ? 0 : changes.octave.shift ?? slot.octave.shift };
@@ -673,6 +673,7 @@ export class MockPractice {
       slot.strictness = changes.strictness;
       if (this.st.song_id === songId) this.st.strictness = changes.strictness ?? this.host.settings().practice?.strictness ?? "standard";
     }
+    if (changes.singer !== undefined && this.st.song_id === songId) this.st.singer = changes.singer;
     this.emitState();
     return this.snapshot();
   }

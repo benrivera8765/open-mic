@@ -29,6 +29,7 @@
 //! Lyrics are read only to attach words to notes; nothing here prints them.
 
 pub mod singable;
+pub mod singers;
 
 use std::io::Read;
 use std::path::Path;
@@ -514,7 +515,24 @@ pub fn build_for_song(path: &Path, cfg: &GuideConfig, app: &GuideApp, ctl: &mut 
     // the references, never the guide).
     let lyrics = song.effective_lyrics().ok().flatten();
     let is_override = song.user_state().lyrics_override.is_some();
-    set_word_refs(&mut doc, lyrics.as_ref(), is_override, song.effective_settings().lyrics_offset_ms);
+    let offset_ms = song.effective_settings().lyrics_offset_ms;
+    set_word_refs(&mut doc, lyrics.as_ref(), is_override, offset_ms);
+    // Two singers? Only when the lyrics do not say (D-287); kept only for a duet.
+    if let Some(l) = lyrics.as_ref().filter(|l| singers::from_lyrics(&singers::lyric_values(l)).is_none()) {
+        let off = offset_ms as f64 / 1000.0;
+        let spans: Vec<singers::LineSpan> = l
+            .lines
+            .iter()
+            .zip(l.backing_words())
+            .map(|(ln, b)| singers::LineSpan { start: ln.start + off, end: ln.end + off, skip: ln.words.is_empty() || (!b.is_empty() && b.iter().all(|&x| x)) })
+            .collect();
+        let midi: Vec<f32> = g.curve.f0_hz.iter().map(|&f| if f > 0.0 { jk_pitch::guide::hz_to_midi(f64::from(f)) as f32 } else { 0.0 }).collect();
+        let several = singers::credits_several(&m.title, &m.artist);
+        let s = singers::from_voice(&a.samples, a.sample_rate, &midi, g.curve.hop_s, &spans, several);
+        if s.count == 2 {
+            doc.extra.insert("singers".into(), singers::guide_entry(&s));
+        }
+    }
     ctl.report(1.0);
     Ok(Built { doc, curve, seconds })
 }

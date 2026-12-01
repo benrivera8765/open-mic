@@ -14,5 +14,7 @@ serde_json = "1"
 # SHA-256 of the lead vocal chunk for the guide's provenance (the version jk-dsp uses).
 sha2 = "0.11"
 crc32fast = "1.5.5"
+# FFT for the voice features that tell two singers apart (singers.rs; jk-pitch's version).
+realfft = "3.5"
 
 [dev-dependencies]

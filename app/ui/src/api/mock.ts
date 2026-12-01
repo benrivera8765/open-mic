@@ -1418,6 +1418,12 @@ export class MockApi implements Api {
     this.sessions.splice(i, 1);
     return this.reply(undefined);
   }
+  recorderRecordingDelete(path: string): Promise<void> {
+    const i = this.recordings.findIndex((x) => x.path === path);
+    if (i < 0) return this.reject(fail("not_found", "That recording could not be found."));
+    this.recordings.splice(i, 1);
+    return this.reply(undefined);
+  }
   recorderPreview(path: string): Promise<void> {
     void this.recorderPreviewStop();
     this.emit("recorder://preview", { path, playing: true });
@@ -1708,7 +1714,7 @@ export class MockApi implements Api {
   practiceAgain(): Promise<PracticeState> {
     return this.practiceCall(() => this.practice.again());
   }
-  practiceSongSet(songId: string, changes: { octave?: { mode: OctaveMode; shift?: number }; strictness?: Strictness | null }): Promise<PracticeState> {
+  practiceSongSet(songId: string, changes: { octave?: { mode: OctaveMode; shift?: number }; strictness?: Strictness | null; singer?: number }): Promise<PracticeState> {
     return this.practiceCall(() => this.practice.songSet(songId, changes));
   }
   practiceExclude(songId: string, span: ExcludedSpan, excluded: boolean): Promise<{ excluded: ExcludedSpan[] }> {

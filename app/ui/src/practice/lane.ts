@@ -87,6 +87,11 @@ export interface LaneParams {
    * their piano rows (lanerenderer.ts, "Device pixels").
    */
   dpr?: number;
+  /**
+   * Show one singer of a duet (D-287): 1 or 2 keeps the notes and words of that singer
+   * (and those sung by both); absent or 3 shows everyone. Notes keep their guide index.
+   */
+  singer?: number;
 }
 
 export interface LaneNote {
@@ -208,6 +213,12 @@ export function layoutLane(guide: PracticeGuide, lyrics: Lyrics | null, duration
     glideIn: n.glide_in,
     word: n.word ? `${n.word[0]}:${n.word[1]}` : null,
   }));
+  // One singer of a duet (D-287): the other's notes and words are left out.
+  const only = params.singer === 1 || params.singer === 2 ? params.singer : 0;
+  const lineMask = new Map<number, number>();
+  for (const n of guide.notes) if (n.word && n.singer) lineMask.set(n.word[0], (lineMask.get(n.word[0]) ?? 0) | n.singer);
+  const keep = (mask: number | undefined) => !only || ((mask ?? 3) & only) !== 0;
+  if (only) notes.splice(0, notes.length, ...notes.filter((n) => keep(guide.notes[n.i].singer)));
   const pitched = notes.filter((n) => n.kind === "pitched" && Number.isFinite(n.lane));
   let lo = pitched.length ? Math.min(...pitched.map((n) => n.lane)) : 57;
   let hi = pitched.length ? Math.max(...pitched.map((n) => n.lane)) : 69;
@@ -239,6 +250,7 @@ export function layoutLane(guide: PracticeGuide, lyrics: Lyrics | null, duration
     }
     const backing = backingWords(lyrics);
     for (const [li, line] of lyrics.lines.entries()) {
+      if (!keep(lineMask.get(li))) continue;
       for (const [wi, wd] of line.words.entries()) {
         const text = wd.chars.map((c) => c[0]).join("").trim();
         if (!text) continue;

@@ -56,6 +56,7 @@ import {
   useApp,
 } from "../state/app";
 import { Select } from "./common";
+import { addToQueue, SongQueue } from "./Queue";
 import { PlateButton, TitleStripCard, TitleStripRack, TransportIcon } from "../skin";
 
 /** Case- and accent-insensitive text for searching ("Frère" matches "frere"). */
@@ -266,6 +267,7 @@ function SkinCard({ song, code, current, picking, onDelete }: { song: SongSummar
       />
       {!picking && (
         <div class="library__strip-actions">
+          {!damaged && <PlateButton size="sm" class="library__queue" label="+ Up next" title={`Add ${song.title || "this song"} to Up next`} onClick={() => addToQueue([song.song_id])} />}
           <AddPracticeButton song={song} skin />
           <TrashButton song={song} skin onDelete={onDelete} />
         </div>
@@ -359,6 +361,11 @@ function Card({ song, code, current, picking, onDelete }: { song: SongSummary; c
       {card}
       {!picking && (
         <div class="title-strip__actions">
+          {!damaged && (
+            <button type="button" class="button button--small library__queue" aria-label={`Add ${song.title || "this song"} to Up next`} onClick={() => addToQueue([song.song_id])}>
+              + Up next
+            </button>
+          )}
           <AddPracticeButton song={song} skin={false} />
           <TrashButton song={song} skin={false} onDelete={onDelete} />
         </div>
@@ -846,11 +853,12 @@ export function Library({ skin = false }: { skin?: boolean }) {
   const selectBar = picking && (
     <div class="library__select-bar" role="group" aria-label="Selected songs">
       <span class="library__select-count" aria-live="polite">
-        {ticked.size === 0 ? "Tick the songs to delete" : `${ticked.size} selected`}
+        {ticked.size === 0 ? "Tick songs to queue or delete" : `${ticked.size} selected`}
       </span>
       {skin ? (
         <>
           <PlateButton size="sm" class="library__select-all" label={allTicked ? "None" : "All"} title={allTicked ? "Untick every song" : "Tick every song shown"} onClick={() => setTicked(allTicked ? new Set() : new Set(selectable))} />
+          <PlateButton size="sm" class="library__queue-ticked" label={`Up next ${ticked.size || ""}`.trim()} title="Add the ticked songs to Up next" disabled={ticked.size === 0} onClick={() => addToQueue(shown.filter((s) => ticked.has(s.song_id)).map((s) => s.song_id))} />
           <PlateButton size="sm" class="library__delete-ticked jk-plate--danger" label={`Delete ${ticked.size || ""}`.trim()} title="Delete the ticked songs (asks first)" disabled={ticked.size === 0} onClick={() => setAsk({ kind: "delete", ids: [...ticked] })} />
           <PlateButton size="sm" class="library__select-done" label="Done" title="Leave Select (Esc)" onClick={stopPicking} />
         </>
@@ -858,6 +866,9 @@ export function Library({ skin = false }: { skin?: boolean }) {
         <>
           <button type="button" class="button library__select-all" onClick={() => setTicked(allTicked ? new Set() : new Set(selectable))}>
             {allTicked ? "Select none" : "Select all"}
+          </button>
+          <button type="button" class="button library__queue-ticked" disabled={ticked.size === 0} onClick={() => addToQueue(shown.filter((s) => ticked.has(s.song_id)).map((s) => s.song_id))}>
+            Add to Up next{ticked.size ? ` ${ticked.size}` : ""}
           </button>
           <button type="button" class="button button--danger library__delete-ticked" disabled={ticked.size === 0} onClick={() => setAsk({ kind: "delete", ids: [...ticked] })}>
             Delete{ticked.size ? ` ${ticked.size}` : ""}
@@ -917,6 +928,7 @@ export function Library({ skin = false }: { skin?: boolean }) {
             <DeletedView skin query={query} onAsk={setAsk} />
           ) : (
             <>
+              {!picking && !noSongs && <SongQueue />}
               {empty}
               {shown.length > 0 && (
                 <TitleStripRack label="Songs">
@@ -958,6 +970,7 @@ export function Library({ skin = false }: { skin?: boolean }) {
         <DeletedView skin={false} query={query} onAsk={setAsk} />
       ) : (
         <>
+          {!picking && !noSongs && <SongQueue />}
           {empty}
           <ul class="title-strip-rack" aria-label="Songs">
             {shown.map((s) => (

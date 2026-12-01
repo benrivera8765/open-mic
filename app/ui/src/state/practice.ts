@@ -17,7 +17,7 @@ import type { MicLevelsEvent, MicList, MicPermission, OctaveMode, PracticeGuide,
 import { measureLaneCost } from "../practice/lanecost";
 import { LiveStore } from "../practice/live";
 import { KeyTimeline } from "../practice/pitch";
-import { clock, store, toast } from "./app";
+import { clock, setPracticeProbe, store, toast } from "./app";
 import { Store, useSelector } from "./store";
 
 export type PracticePanel = null | "permission" | "picker" | "music";
@@ -59,6 +59,7 @@ export const practiceStore = new Store<PracticeUi>({
   musicSeen: false,
   error: null,
 });
+setPracticeProbe(() => practiceStore.get().on);
 
 export const usePractice = <T>(selector: (s: PracticeUi) => T): T => useSelector(practiceStore, selector);
 
@@ -440,6 +441,20 @@ export async function setStrictness(strictness: Strictness | null): Promise<void
   if (!api?.practiceSongSet || !id) return;
   try {
     applyState(await api.practiceSongSet(id, { strictness }));
+  } catch (err) {
+    toast(errorMessage(err), "error");
+  }
+}
+
+/** Duets (D-287): whose part is shown and graded, 1, 2 or 3 (both); saved in the song. */
+export async function setSinger(singer: number): Promise<void> {
+  const id = store.get().song?.summary.song_id;
+  if (!api?.practiceSongSet || !id) return;
+  try {
+    const st = await api.practiceSongSet(id, { singer });
+    if (practiceStore.get().on) practiceStore.set({ state: { ...st, singer: st.singer ?? singer } });
+    // The other singer's notes are no longer graded: fetch the guide again.
+    void loadGuide();
   } catch (err) {
     toast(errorMessage(err), "error");
   }

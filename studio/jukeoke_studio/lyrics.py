@@ -73,6 +73,8 @@ class Line:
     # aligner uses these as soft anchors (windows), never as final times.
     start: float | None = None
     end: float | None = None
+    # Who sings it when the lyrics name two singers (D-287): 1, 2 or 3 (both); None = not said.
+    singer: int | None = None
 
     @property
     def text(self) -> str:
@@ -152,13 +154,64 @@ def make_line(text: str, start: float | None = None, end: float | None = None) -
     return Line(words=words, start=start, end=end)
 
 
+# Lines that lyrics web pages add around the words (copied along with them): never sung.
+_PAGE_JUNK_RE = regex.compile(
+    r"^\s*(?:you might also like|see .{1,80} live|get tickets as low as .*|\d*\s*embed)\s*$", regex.IGNORECASE)
+_TITLE_LINE_RE = regex.compile(r"(?i:\bcontributors?\b.*)$|\bLyrics\s*$")
+_TRAILING_EMBED_RE = regex.compile(r"\d*Embed\s*$")
+# "[Verse 2: Name]", "[Chorus: Name & Other]": the singers a section header names.
+_HEADER_NAMES_RE = regex.compile(r"^\s*\[[^\]:]*:\s*([^\]]+)\]\s*$")
+_NAME_SPLIT_RE = regex.compile(r"\s*(?:&|,|\+|/|\band\b|\bwith\b)\s*", regex.IGNORECASE)
+_BOTH_WORDS = {"both", "all", "together", "everyone", "duet"}
+
+
+def _header_singers(raw: str, known: list[str]) -> int | None:
+    """The singer mask a header names (1, 2 or 3), adding new names to ``known``; None
+    when it names nobody. The first name met is singer 1, the second singer 2."""
+    m = _HEADER_NAMES_RE.match(clean_line(raw))
+    if not m:
+        return None
+    names = [n.strip().lower() for n in _NAME_SPLIT_RE.split(m.group(1)) if n.strip()]
+    if any(n in _BOTH_WORDS for n in names):
+        return 3
+    mask = 0
+    for n in names:
+        if n not in known and len(known) < 2:
+            known.append(n)
+        if n in known:
+            mask |= 1 << known.index(n)
+    return mask or None
+
+
 def parse_plain_text(text: str) -> list[Line]:
-    """Plain lyrics -> lines. Blank lines (stanza breaks) and section headers are dropped."""
+    """Plain lyrics -> lines. Blank lines (stanza breaks), section headers and the lines
+    lyrics pages add ("You might also like", a "... Lyrics" title line, "Embed") are
+    dropped. Headers that name two singers ("[Verse 2: Name]") set each line's
+    ``singer`` (D-287); with fewer than two names no line gets one."""
+    raws = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    first = next((i for i, r in enumerate(raws) if r.strip()), None)
+    if first is not None and _TITLE_LINE_RE.search(raws[first]) and not is_section_header(clean_line(raws[first])):
+        raws[first] = ""
+    last = next((i for i in range(len(raws) - 1, -1, -1) if raws[i].strip()), None)
+    if last is not None:
+        raws[last] = _TRAILING_EMBED_RE.sub("", raws[last])
     out = []
-    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+    known: list[str] = []
+    current: int | None = None
+    for raw in raws:
+        if _PAGE_JUNK_RE.match(raw):
+            continue
+        t = clean_line(raw)
+        if t and is_section_header(t):
+            current = _header_singers(t, known)
+            continue
         ln = make_line(raw)
         if ln is not None:
+            ln.singer = current
             out.append(ln)
+    if len(known) < 2 and not any(ln.singer == 3 for ln in out):
+        for ln in out:
+            ln.singer = None
     return out
 
 

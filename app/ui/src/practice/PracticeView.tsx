@@ -17,6 +17,7 @@ import {
   openMicSettings,
   openPicker,
   setOctave,
+  setSinger,
   showPanel,
   startPractice,
   stopPractice,
@@ -211,6 +212,25 @@ export function resetHiddenWatchNotes(): void {
  * Watch only for a reason the singer can fix: say so with the exact steps, in a slim
  * banner above the lane (never over the notes).
  */
+/** Duets (D-287): sing Singer 1's part, Singer 2's, or both (two lanes, one above the other). */
+function SingerChoice({ singer }: { singer: number }) {
+  const opts: [number, string][] = [
+    [1, "Singer 1"],
+    [2, "Singer 2"],
+    [3, "Both"],
+  ];
+  return (
+    <div class="practice__singers" role="group" aria-label="Two singers: which part to show and grade">
+      <span class="practice__singers-label">Two singers:</span>
+      {opts.map(([n, text]) => (
+        <button key={n} type="button" class={`button button--small${singer === n ? " button--primary" : ""}`} aria-pressed={singer === n} onClick={() => void setSinger(n)}>
+          {text}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function WatchOnlyNote({ st, follow }: { st: PracticeState; follow: boolean }) {
   const w = st.watch_only;
   const perm = usePractice((s) => s.permission);
@@ -318,34 +338,55 @@ export function PracticeView({ song, lyricsOffsetS, deviceOffsetS }: { song: Son
   else body = null;
 
   const laneReady = !!st && !!p.guide && (st.phase === "listening" || st.phase === "watch_only" || st.phase === "result");
+  // Duets (D-287): one singer's lane, or both, one above the other, each with its own piano.
+  const duet = (p.guide?.singers ?? 1) >= 2;
+  const singer = duet ? (st?.singer ?? 1) : 3;
+  const two = duet && singer === 3;
+  const lane = (only?: number) => (
+    <PracticeLane
+      guide={p.guide!}
+      lyrics={song.lyrics}
+      lyricsOffsetS={lyricsOffsetS}
+      duration={song.summary.duration_s}
+      offsetS={deviceOffsetS}
+      pianoSide={pr.piano_side}
+      words={pr.words_under_notes}
+      simple={pr.simple_lane}
+      reduceMotion={reduce}
+      watchOnly={st!.phase === "watch_only"}
+      follow={look.watch_follow}
+      celebrate={look.celebrate}
+      celebration={look.celebration}
+      celebrateFreq={look.celebrate_freq}
+      pitchFx={look.pitch_fx}
+      barColor={LANE_BAR_COLORS[look.lane_bars]}
+      octaveMode={st!.octave.mode}
+      spelling={spelling}
+      colors={colors}
+      singer={only}
+    />
+  );
   return (
     <div class={`practice${showLyrics ? "" : " practice--lane-only"}`} data-phase={st?.phase ?? "starting"}>
       {/* In the flow above the lane, not over it: the notes are never covered. */}
       {st && laneReady && <WatchOnlyNote st={st} follow={look.watch_follow} />}
-      <div class="practice__lane">
-        {laneReady && (
-          <PracticeLane
-            guide={p.guide!}
-            lyrics={song.lyrics}
-            lyricsOffsetS={lyricsOffsetS}
-            duration={song.summary.duration_s}
-            offsetS={deviceOffsetS}
-            pianoSide={pr.piano_side}
-            words={pr.words_under_notes}
-            simple={pr.simple_lane}
-            reduceMotion={reduce}
-            watchOnly={st!.phase === "watch_only"}
-            follow={look.watch_follow}
-            celebrate={look.celebrate}
-            celebration={look.celebration}
-            celebrateFreq={look.celebrate_freq}
-            pitchFx={look.pitch_fx}
-            barColor={LANE_BAR_COLORS[look.lane_bars]}
-            octaveMode={st!.octave.mode}
-            spelling={spelling}
-            colors={colors}
-          />
-        )}
+      {st && laneReady && duet && <SingerChoice singer={singer} />}
+      <div class={`practice__lane${two ? " practice__lane--two" : ""}`}>
+        {laneReady &&
+          (two ? (
+            <>
+              <div class="practice__half">
+                <span class="practice__half-label">Singer 1</span>
+                {lane(1)}
+              </div>
+              <div class="practice__half">
+                <span class="practice__half-label">Singer 2</span>
+                {lane(2)}
+              </div>
+            </>
+          ) : (
+            lane(duet ? singer : undefined)
+          ))}
         {st && laneReady && <Chips st={st} />}
       </div>
       {showLyrics && laneReady && (

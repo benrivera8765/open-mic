@@ -3,6 +3,7 @@
 // `useApp(selector)` and call the functions exported here; only this module talks
 // to the API, so every command's error handling and optimistic update lives in one
 // place.
+import { takeNext } from "../lib/queue";
 import type { Api } from "../api/client";
 import { errorMessage } from "../api/client";
 import type {
@@ -206,6 +207,7 @@ export async function init(theApi: Api): Promise<void> {
   api.on("playback://state", (ps) => {
     store.set({ player: ps });
     if (ps.state === "ended" || ps.state === "error" || ps.state === "paused") kick();
+    if (ps.state === "ended") void advanceQueue();
   });
   api.on("playback://error", (e) => toast(e.message, "error"));
   api.on("library://changed", () => void refreshLibrary());
@@ -611,6 +613,32 @@ export function deviceOffsetMs(s: AppSettings | null): number {
 // ---------------------------------------------------------------------------
 // Songs and playback
 // ---------------------------------------------------------------------------
+
+/**
+ * A song ended on the stage: the next song in "Up next" starts (D-288). Not in practice,
+ * where the result comes first; songs no longer in the Library are skipped.
+ */
+/**
+ * state/practice.ts tells whether practice mode is on. The two modules import each other,
+ * so the check is kept on this (hoisted) function, usable whatever order they load in.
+ */
+export function setPracticeProbe(f: () => boolean): void {
+  (setPracticeProbe as { probe?: () => boolean }).probe = f;
+}
+function practiceOn(): boolean {
+  return (setPracticeProbe as { probe?: () => boolean }).probe?.() ?? false;
+}
+
+async function advanceQueue(): Promise<void> {
+  const q = store.get().settings?.ui.queue ?? [];
+  if (q.length === 0 || practiceOn()) return;
+  const { next, rest } = takeNext(q, store.get().library?.songs ?? []);
+  changeSettings({ ui: { queue: rest } });
+  if (!next) return;
+  const s = store.get().library?.songs.find((x) => x.song_id === next);
+  if (s) toast(`Up next: ${s.title || "Untitled"}`);
+  await loadSong(next, { play: true, screen: store.get().screen });
+}
 
 export async function loadSong(songId: string, opts: { play?: boolean; screen?: Screen } = {}): Promise<boolean> {
   if (!api) return false;

@@ -186,6 +186,23 @@ pub struct OctaveView {
     pub settled: bool,
 }
 
+/// The song's chosen singer (`lane.singer`: 1, 2 or 3 = both), default the first (D-287).
+fn slot_singer(p: &jk_format::practice::Practice) -> u8 {
+    p.lane.get("singer").and_then(Value::as_u64).filter(|v| (1..=3).contains(v)).map_or(1, |v| v as u8)
+}
+
+impl Session {
+    /// What the grade leaves out: the singer's own exclusions and, in a duet, the notes
+    /// of the singer not chosen (D-287).
+    fn grading_spans(&self) -> Vec<(f64, f64)> {
+        let mut v: Vec<(f64, f64)> = self.excluded.iter().map(|e| (e.start, e.end)).collect();
+        if let Some(g) = &self.guide {
+            v.extend(g.other_singer_spans(self.singer));
+        }
+        v
+    }
+}
+
 /// An excluded span ("the guide is wrong here"), SONG_FORMAT 11 `excluded`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExcludedSpan {
@@ -213,6 +230,9 @@ pub struct PracticeStateView {
     pub take: Option<TakeView>,
     pub excluded: Vec<ExcludedSpan>,
     pub last_result: Option<Value>,
+    /// Whose part is shown and graded when two singers share the lead: 1, 2 or 3 (both),
+    /// D-287. Saved per song (`lane.singer`).
+    pub singer: u8,
 }
 
 /// `practice_target_at` (internal, screen checks).
@@ -282,6 +302,8 @@ struct Session {
     latency: LatencyView,
     take: Option<TakeView>,
     excluded: Vec<ExcludedSpan>,
+    /// 1, 2 or 3 (both): whose notes are graded (D-287).
+    singer: u8,
     last_result: Option<Value>,
     worker: Option<WorkerHandle>,
     /// Cancels an on-the-spot guide build wait.
@@ -710,6 +732,7 @@ impl PracticeService {
                     take: None,
                     excluded: Vec::new(),
                     last_result: None,
+                    singer: 1,
                 }
             }
             Some(s) => PracticeStateView {
@@ -732,6 +755,7 @@ impl PracticeService {
                 take: s.take.clone(),
                 excluded: s.excluded.clone(),
                 last_result: s.last_result.clone(),
+                singer: s.singer,
             },
         }
     }
@@ -810,6 +834,7 @@ impl PracticeService {
             .as_ref()
             .map(|p| p.excluded.iter().map(|e| ExcludedSpan { line: e.line, start: e.start, end: e.end }).collect())
             .unwrap_or_default();
+        let singer = slot.as_ref().map(slot_singer).unwrap_or(1);
         let session = Session {
             song_id: song_id.clone(),
             path: path.clone(),
@@ -827,6 +852,7 @@ impl PracticeService {
             latency: LatencyView { applied_ms: 0.0, source: "none", measured_ms: None, manual_ms: 0.0 },
             take: None,
             excluded,
+            singer,
             last_result: None,
             worker: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -1066,7 +1092,7 @@ impl PracticeService {
             channel_choice: channel,
             octave: (s.octave_mode, s.octave_shift),
             strictness: s.strictness,
-            excluded: s.excluded.iter().map(|e| (e.start, e.end)).collect(),
+            excluded: s.grading_spans(),
             auto_latency: settings.practice.auto_latency,
             stored_latency_s: stored.filter(|_| settings.practice.auto_latency),
             manual_ms: manual,
@@ -1305,7 +1331,7 @@ impl PracticeService {
     pub fn song_set(&self, song_id: &str, changes: &Value) -> ApiResult<PracticeStateView> {
         let path = self.library.resolve(song_id)?;
         let obj = changes.as_object().ok_or_else(|| ApiError::bad_request("The changes must be an object."))?;
-        if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "octave" | "strictness")) {
+        if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "octave" | "strictness" | "singer")) {
             return Err(ApiError::bad_request(format!("Unknown practice setting '{k}'.")));
         }
         let mut octave: Option<(OctaveMode, Option<i32>)> = None;
@@ -1336,9 +1362,20 @@ impl PracticeService {
                 _ => return Err(ApiError::bad_request("strictness must be relaxed, standard, strict or null.")),
             });
         }
+        let singer: Option<u8> = match obj.get("singer") {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|x| (1..=3).contains(x))
+                    .ok_or_else(|| ApiError::bad_request("singer must be 1, 2 or 3 (both)."))? as u8,
+            ),
+        };
         let mut new_octave = None;
         let mut new_strict = None;
         self.save_slot(&path, |p| {
+            if let Some(n) = singer {
+                p.lane.insert("singer".into(), json!(n));
+            }
             if let Some((mode, shift)) = octave {
                 p.octave.mode = mode.name().into();
                 if let Some(sh) = shift {
@@ -1367,18 +1404,24 @@ impl PracticeService {
                     if let Some(st) = new_strict {
                         s.strictness = st.unwrap_or(app_strictness);
                     }
-                    s.worker.as_ref().map(|w| w.tx.clone())
+                    if let Some(n) = singer {
+                        s.singer = n;
+                    }
+                    s.worker.as_ref().map(|w| (w.tx.clone(), s.grading_spans()))
                 }
                 None => None,
             };
             self.emit_state_locked(&mut g, false);
             tx
         };
-        if let Some(tx) = tx {
+        if let Some((tx, spans)) = tx {
             let _ = tx.send(Cmd::Settings {
                 octave: new_octave,
                 strictness: new_strict.map(|s| s.unwrap_or(app_strictness)),
             });
+            if singer.is_some() {
+                let _ = tx.send(Cmd::Excluded(spans));
+            }
         }
         Ok(self.state())
     }
@@ -1413,15 +1456,15 @@ impl PracticeService {
             let tx = match g.as_mut().filter(|s| s.song_id == song_id) {
                 Some(s) => {
                     s.excluded = list.clone();
-                    s.worker.as_ref().map(|w| w.tx.clone())
+                    s.worker.as_ref().map(|w| (w.tx.clone(), s.grading_spans()))
                 }
                 None => None,
             };
             self.emit_state_locked(&mut g, false);
             tx
         };
-        if let Some(tx) = tx {
-            let _ = tx.send(Cmd::Excluded(list.iter().map(|e| (e.start, e.end)).collect()));
+        if let Some((tx, spans)) = tx {
+            let _ = tx.send(Cmd::Excluded(spans));
         }
         Ok(list)
     }
@@ -1485,7 +1528,7 @@ impl PracticeService {
         if let Some((g, ex)) = lock(&self.session)
             .as_ref()
             .filter(|s| s.song_id == id)
-            .and_then(|s| s.guide.clone().map(|g| (g, s.excluded.iter().map(|e| (e.start, e.end)).collect::<Vec<_>>())))
+            .and_then(|s| s.guide.clone().map(|g| (g, s.grading_spans())))
         {
             return Ok(g.view(&ex));
         }
@@ -1493,11 +1536,9 @@ impl PracticeService {
         match self.acquire_guide(&id, &path) {
             Acquire::Ready(sg) => {
                 let song = jk_format::SongFile::open(&path)?;
-                let ex: Vec<(f64, f64)> = song
-                    .user_state()
-                    .practice()
-                    .map(|p| p.excluded.iter().map(|e| (e.start, e.end)).collect())
-                    .unwrap_or_default();
+                let slot = song.user_state().practice();
+                let mut ex: Vec<(f64, f64)> = slot.as_ref().map(|p| p.excluded.iter().map(|e| (e.start, e.end)).collect()).unwrap_or_default();
+                ex.extend(sg.other_singer_spans(slot.as_ref().map(slot_singer).unwrap_or(1)));
                 Ok(sg.view(&ex))
             }
             Acquire::NotReady(nr) => Err(ApiError::new("no_guide", nr.message)),
@@ -1519,7 +1560,7 @@ impl PracticeService {
             let s = g.as_ref().ok_or_else(|| ApiError::bad_request("Practice is not on."))?;
             let guide = s.guide.clone().ok_or_else(|| ApiError::new("no_guide", "The practice data is not ready yet."))?;
             let shift = if s.octave_mode == OctaveMode::Strict { 0 } else { s.octave_shift };
-            (guide, shift, s.excluded.iter().map(|e| (e.start, e.end)).collect::<Vec<_>>())
+            (guide, shift, s.grading_spans())
         };
         let engine = self.player.engine();
         let key = engine.key_at(position_s, segment).or_else(|| {

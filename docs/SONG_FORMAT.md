@@ -237,6 +237,11 @@ original audio itself is never resampled by the Studio.
   `"kind": "backing"`, are the backing singers', not the lead's. Readers show them as
   secondary and give them no practice bars or grade. The exact rule is
   `jk_format::Lyrics::backing_words`; nothing is stored for it.
+- Two singers (DECISIONS D-287): a line may carry `"singer": 1 | 2 | 3` (a mask: the first
+  singer, the second, both). When any line has one, a line without one is the first
+  singer's. The Studio sets it from pasted lyrics whose labels name two singers
+  ("[Verse 2: Name]"); the app's lyrics editor sets it by hand. Without it, the guide may
+  say who sings each line from the voice (section 10, `singers`).
 
 ## 6. Settings slots
 
@@ -641,9 +646,9 @@ app settings (docs/APP_API.md section 12.7).
   excluded span is not graded. `line` is the index of the lyrics line it was made from,
   for display only (if the lyrics are corrected later, the span still covers the same
   music). Removing the exclusion removes the entry.
-- `lane`: reserved for lane preferences that belong to the song; version 1 defines none
-  (the lane's look depends on the computer and its screen, so those settings are per
-  computer).
+- `lane`: lane preferences that belong to the song (the lane's look depends on the
+  computer and its screen, so those settings are per computer). `lane.singer` (D-287):
+  in a duet, whose part the lane shows and the grade counts: 1, 2 or 3 (both); default 1.
 - `best`: the best result (highest `overall` among results with `sung_share >= 0.9`
   that are not `untrusted`), kept even after it leaves `recent`; `null` before there is
   one.
@@ -719,3 +724,12 @@ data (a `lyrics_override`) can make the app rewrite the file (section 6).
   replacing a guide in an existing file (section 7.1); validation additions (section 9).
   Minor change: 1.0 readers open and play 1.1 files and keep the new data when they
   write.
+
+### Guide: two singers (D-287)
+
+A guide built by jk-guide 0.4.0 or later may carry, at the top level of the `guide` chunk,
+`"singers": { "method": "jk-guide singers 0.1", "count": 2, "per_line": [1, 2, 3, ...],
+"separation": 2.24 }`: one mask per line of the lyrics it was built against (1, 2, 3 as in
+section 5), written only when the song was found to be a duet from the voice (and only
+when the lyrics do not say themselves). Readers use the lyrics' own `singer` values first,
+then this list when it has as many entries as the lyrics have lines, else one singer.

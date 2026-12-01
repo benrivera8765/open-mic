@@ -319,6 +319,20 @@ function LineRow({ d, i, selected, onSelect, apply }: { d: Draft; i: number; sel
         <button type="button" class="button button--small" aria-label={`Play from line ${i + 1}`} onClick={() => void seek(Math.max(0, l.start - 2)).then(() => play())}>
           ▶ Play
         </button>
+        {/* Duets (D-287): who sings the line; marking any line overrides the guess from the voice. */}
+        <select
+          class="sync__line-singer"
+          aria-label={`Who sings line ${i + 1}`}
+          value={String(typeof l.singer === "number" ? l.singer : 1)}
+          onChange={(e) => {
+            const v = Number((e.currentTarget as HTMLSelectElement).value);
+            apply({ ...d.lyrics, lines: d.lyrics.lines.map((x, j) => (j === i ? { ...x, singer: v } : x)) }, i);
+          }}
+        >
+          <option value="1">Singer 1</option>
+          <option value="2">Singer 2</option>
+          <option value="3">Both</option>
+        </select>
       </span>
     </li>
   );

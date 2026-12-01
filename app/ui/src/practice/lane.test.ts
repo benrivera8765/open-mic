@@ -300,3 +300,23 @@ describe("practice lane: backing vocals (D-282)", () => {
     expect(L.words.map((w) => [w.start, w.row])).toEqual(plain.words.map((w) => [w.start, w.row]));
   });
 });
+
+describe("duets (D-287)", () => {
+  // The demo song's lines 0-2 as singer 1, line 3 by both, the rest singer 2.
+  const mask = (line: number) => (line <= 2 ? 1 : line === 3 ? 3 : 2);
+  const duet: PracticeGuide = { ...demoGuide, singers: 2, notes: demoGuide.notes.map((n) => ({ ...n, singer: n.word ? mask(n.word[0]) : 3 })) };
+  const linesOf = (L: ReturnType<typeof layoutLane>) => new Set(L.notes.map((n) => duet.notes[n.i].word?.[0]));
+
+  it("one singer's lane keeps that singer's notes (and both's) with their guide index", () => {
+    const all = layoutLane(duet, demo.lyrics, demo.duration_s, SIZES[0], measure);
+    const one = layoutLane(duet, demo.lyrics, demo.duration_s, { ...SIZES[0], singer: 1 }, measure);
+    const two = layoutLane(duet, demo.lyrics, demo.duration_s, { ...SIZES[0], singer: 2 }, measure);
+    expect(one.notes.length + two.notes.length).toBe(all.notes.length + all.notes.filter((n) => duet.notes[n.i].singer === 3).length);
+    expect([...linesOf(one)].every((l) => l === undefined || l <= 3)).toBe(true);
+    expect([...linesOf(two)].every((l) => l === undefined || l >= 3)).toBe(true);
+    for (const n of one.notes) expect(duet.notes[n.i].start).toBe(n.start);
+    expect(one.words.length).toBeLessThan(all.words.length);
+    // Absent or 3: everyone.
+    expect(layoutLane(duet, demo.lyrics, demo.duration_s, { ...SIZES[0], singer: 3 }, measure).notes.length).toBe(all.notes.length);
+  });
+});

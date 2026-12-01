@@ -3,6 +3,9 @@
 // or type them, and the Studio lines the given words up with the singing (STUDIO_PROTOCOL 7,
 // lyrics mode "text"). Used by the Recorder's "Make a karaoke song" dialog and by songs
 // waiting in the Studio queue. Class hooks: .lyrics-choice, .lyrics-choice__text.
+import { useState } from "preact/hooks";
+import { errorMessage } from "../api/client";
+import { getApiSync } from "../state/app";
 import { useId } from "./common";
 
 export interface LyricsPick {
@@ -17,8 +20,46 @@ export function lyricsRequest(p: LyricsPick): { mode: "auto" | "text"; text: str
   return p.mode === "text" && p.text.trim() ? { mode: "text", text: p.text, lrc: null } : { mode: "auto", text: null, lrc: null };
 }
 
-export function LyricsChoice({ value, onChange, label }: { value: LyricsPick; onChange: (v: LyricsPick) => void; label: string }) {
+/** What to search the web for (D-286): the song's artist, title and length. */
+export interface LyricsSearch {
+  artist: string;
+  title: string;
+  duration_s: number | null;
+}
+
+/** Synced lyrics as plain text: one line per timed line, the time tags removed. */
+export function lrcToText(lrc: string): string {
+  return lrc
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\[[^\]]*\]/g, "").trim())
+    .filter((l) => l)
+    .join("\n");
+}
+
+export function LyricsChoice({ value, onChange, label, search }: { value: LyricsPick; onChange: (v: LyricsPick) => void; label: string; search?: LyricsSearch }) {
   const id = useId("lyrics");
+  const [found, setFound] = useState<string | null>(null);
+  const [searching, setSearching] = useState(false);
+  const canSearch = !!search && search.title.trim() !== "";
+  const searchWeb = async () => {
+    if (!search) return;
+    setSearching(true);
+    setFound(null);
+    try {
+      const r = await getApiSync().studioLyricsLookup({ artist: search.artist, title: search.title, album: null, duration_s: search.duration_s });
+      const hit = r.results.find((x) => (x.plain ?? "").trim() || (x.synced_lrc ?? "").trim());
+      if (!hit) {
+        setFound("Nothing found online for this title and artist: paste the lyrics instead, or let them be found automatically.");
+        return;
+      }
+      onChange({ mode: "text", text: (hit.plain ?? "").trim() || lrcToText(hit.synced_lrc ?? "") });
+      setFound(`Found on ${hit.service}. Check them below; they are lined up with the singing.`);
+    } catch (err) {
+      setFound(errorMessage(err));
+    } finally {
+      setSearching(false);
+    }
+  };
   return (
     <fieldset class="lyrics-choice">
       <legend>{label}</legend>
@@ -28,6 +69,12 @@ export function LyricsChoice({ value, onChange, label }: { value: LyricsPick; on
       <label class="radio">
         <input type="radio" name={id} checked={value.mode === "text"} onChange={() => onChange({ ...value, mode: "text" })} /> I'll paste or type the lyrics
       </label>
+      {canSearch && (
+        <button type="button" class="button button--small lyrics-choice__search" disabled={searching} onClick={() => void searchWeb()}>
+          {searching ? "Searching…" : "Search the web for the lyrics"}
+        </button>
+      )}
+      {found && <p class="hint lyrics-choice__found">{found}</p>}
       {value.mode === "text" && (
         <textarea
           class="lyrics-choice__text"
@@ -37,6 +84,9 @@ export function LyricsChoice({ value, onChange, label }: { value: LyricsPick; on
           placeholder="Paste or type the lyrics, one sung line per line. They are lined up with the singing."
           onInput={(e) => onChange({ mode: "text", text: (e.currentTarget as HTMLTextAreaElement).value })}
         />
+      )}
+      {value.mode === "text" && (
+        <p class="hint">Paste them as they are: labels such as [Verse 1], [Chorus] or (Bridge), and blank lines, are ignored. A label that names the singers, such as [Verse 2: Name], also tells the app who sings that part.</p>
       )}
     </fieldset>
   );

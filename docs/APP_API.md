@@ -460,7 +460,11 @@ Windows' media controls (a music app, a browser playing audio).
 - `recorder_session_stop(pause_player?: boolean) -> RecordingSession` - stops following the
   player, stops the capture, pauses the player (default true), and splits the master in
   the background (`recorder://session` events with `progress`).
-- `recorder_sessions_list() -> { sessions: RecordingSession[] }`, newest first.
+- `recorder_sessions_list() -> { sessions: RecordingSession[] }`, newest first. Each session
+  has `bytes`: the space its folder takes, what deleting it frees (D-284).
+- `recorder_recording_delete(path)` (D-284): deletes one recording made with Record (a
+  `.wav` directly in Recordings; never the one being recorded, nothing in a session
+  folder). Karaoke songs made from it are separate files and stay.
 - `recorder_session_split(folder) -> RecordingSession` - splits a session again
   (`kept_master`, `failed`, `stopped`, or an `interrupted` one). Rejects with
   `nothing_to_split` when the master was already deleted after a verified split.
@@ -1016,15 +1020,20 @@ interface PracticeGuide {
   notes: { start: number; end: number; midi: number; kind: "pitched" | "unpitched";
            confidence: number; dim: boolean;        // dim: low confidence or octave-flagged: drawn dimmer
            graded: boolean;                          // SONG_FORMAT 10.1's rule, exclusions included
-           glide_in: number; word: [number, number] | null }[];   // [line, word] of the effective lyrics
+           glide_in: number; word: [number, number] | null;        // [line, word] of the effective lyrics
+           singer: 1 | 2 | 3 }[];                     // D-287: who sings it (3 = both, or no lyric line)
   spans: { start: number; end: number; kind: string }[];          // spoken / breath: "speak" bars, never graded
   curve: { hop_s: number; t0_s: number; midi: number[] } | null;  // 0 = unvoiced; two decimals (~150 kB per 4 min)
   lines: { line: number; start: number; end: number }[];          // rows of the breakdown (lyric lines, else phrases);
                                                                    // a line of backing vocals only (SONG_FORMAT 5, D-282) has none
+  singers: 1 | 2;                                                  // D-287: 2 when two singers share the lead
 }
 ```
 
-- `practice_song_set(song_id, changes: { octave?: { mode: "auto" | "fixed" | "strict"; shift?: number }; strictness?: "relaxed" | "standard" | "strict" | null }) -> PracticeState`:
+- `practice_song_set(song_id, changes: { octave?: { mode: "auto" | "fixed" | "strict"; shift?: number }; strictness?: "relaxed" | "standard" | "strict" | null; singer?: 1 | 2 | 3 }) -> PracticeState`:
+  (`singer`, D-287: in a duet, whose notes the lane shows and the grade counts, saved as the
+  song's `lane.singer`; the other singer's notes are left out of the grade like exclusions;
+  `PracticeState.singer` reports it.)
   saved in the song's slot (`practice.octave`, `practice.strictness`), debounced like
   `player_set` and flushed on song change and exit. The lane moves at once; a running
   take grades the notes still to come with the new setting.

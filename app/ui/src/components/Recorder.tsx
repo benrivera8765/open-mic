@@ -29,7 +29,7 @@
 // More hooks: .rec-sessions__toolbar, .rec-sessions__finished, .rec-song--made,
 // .rec-song__badge--made, .rec-song__badge--queued, .rec-song__hide, .rec-song__sing.
 import { useEffect, useState } from "preact/hooks";
-import type { MediaPlayer, RecordedSong, RecorderStatus, RecordingSession, SongSummary, StudioJob } from "../api/types";
+import type { MediaPlayer, RecordedSong, Recording, RecorderStatus, RecordingSession, SongSummary, StudioJob } from "../api/types";
 import { errorMessage } from "../api/client";
 import { formatBytes, formatDb, formatRate, formatSampleFormat, formatTime } from "../lib/format";
 import {
@@ -247,7 +247,13 @@ function MakeSongsDialog({ songs, skin, onClose }: { songs: RecordedSong[]; skin
       <p>Choose where each song's lyrics come from. Lyrics you paste are lined up with the singing. You can still change them in the Studio queue until the song's turn comes.</p>
       <div class="make-songs__list">
         {songs.map((s, k) => (
-          <LyricsChoice key={s.path} label={name(s)} value={picks[k]} onChange={(v) => setPicks((p) => p.map((x, j) => (j === k ? v : x)))} />
+          <LyricsChoice
+            key={s.path}
+            label={name(s)}
+            value={picks[k]}
+            onChange={(v) => setPicks((p) => p.map((x, j) => (j === k ? v : x)))}
+            search={{ artist: s.artist, title: s.title, duration_s: s.track_duration_s ?? s.duration_s }}
+          />
         ))}
       </div>
     </ConfirmDialog>
@@ -312,6 +318,53 @@ function SongRow({
   );
 }
 
+/** One recording made with Record (D-284): made-into-a-song badge, size, Delete. */
+function RecordingItem({ r, made, studioOk, skin, onMake }: { r: Recording; made: boolean; studioOk: boolean; skin: boolean; onMake: () => void }) {
+  const [asking, setAsking] = useState(false);
+  const remove = async () => {
+    try {
+      await getApiSync().recorderPreviewStop?.();
+      await getApiSync().recorderRecordingDelete?.(r.path);
+      await refreshRecordings();
+    } catch (err) {
+      toast(errorMessage(err), "error");
+    } finally {
+      setAsking(false);
+    }
+  };
+  return (
+    <li class={`recordings__item${made ? " recordings__item--made" : ""}`}>
+      <span class="recordings__name">{r.name}</span>
+      <span class="recordings__meta">
+        {formatTime(r.duration_s)} · {formatRate(r.sample_rate)} · {r.channels} ch · {formatBytes(r.bytes)}
+      </span>
+      {r.clipped && <span class="title-strip__badge title-strip__badge--warn">Clipped</span>}
+      {made && <span class="title-strip__badge rec-song__badge rec-song__badge--made">Made · safe to delete</span>}
+      {studioOk && !made && (
+        <button type="button" class="button button--small" onClick={onMake}>
+          Make a karaoke song from this
+        </button>
+      )}
+      {getApiSync().recorderRecordingDelete && (
+        <button type="button" class="button button--small recordings__delete" onClick={() => setAsking(true)}>
+          Delete recording ({formatBytes(r.bytes)})
+        </button>
+      )}
+      {asking && (
+        <ConfirmDialog skin={skin} title={`Delete the recording ${r.name}?`} confirmLabel="Delete the recording" onConfirm={remove} onCancel={() => setAsking(false)}>
+          <p>This deletes only the recorded audio file ({formatBytes(r.bytes)}). It cannot be undone.</p>
+          <p>Karaoke songs are separate files in your Library with their own copy of the music and the singer's voice, so deleting a recording never removes a karaoke song and the guide vocals keep working.</p>
+          {!made && (
+            <p>
+              <strong>No karaoke song has been made from it yet</strong>: after deleting, it can no longer be made.
+            </p>
+          )}
+        </ConfirmDialog>
+      )}
+    </li>
+  );
+}
+
 const STATE_TEXT: Record<RecordingSession["state"], string> = {
   recording: "Recording…",
   stopped: "Waiting to be split into songs",
@@ -335,6 +388,7 @@ function SessionItem({
   s,
   rows,
   showDone,
+  finished = false,
   studioOk,
   skin,
   onMake,
@@ -343,6 +397,8 @@ function SessionItem({
   s: RecordingSession;
   rows: RowState[];
   showDone: boolean;
+  /** Every song made into a karaoke song or hidden: safe to delete (D-284). */
+  finished?: boolean;
   studioOk: boolean;
   skin: boolean;
   onMake: (songs: RecordedSong[]) => void;
@@ -365,6 +421,8 @@ function SessionItem({
   const complete = rows.filter((r) => r.song.status === "complete" && !r.made && !r.queued && !r.hidden).map((r) => r.song);
   const made = rows.filter((r) => r.made).length;
   const hidden = rows.filter((r) => r.hidden && !r.made).length;
+  const notMade = rows.filter((r) => !r.made && !r.hidden).length;
+  const size = s.bytes ? ` (${formatBytes(s.bytes)})` : "";
   const shown = showDone ? rows : rows.filter((r) => !isDone(r));
   const canSplit = s.master_present && (s.state === "kept_master" || s.state === "failed" || s.state === "stopped");
   const makeAll = () => onMake(complete);
@@ -408,17 +466,32 @@ function SessionItem({
         )}
         {canDelete && getApiSync().recorderSessionDelete && (
           <button type="button" class="button button--small rec-session__delete" disabled={busy} onClick={() => setAsking(true)}>
-            Delete
+            Delete recording{size}
           </button>
         )}
       </div>
+      {finished && canDelete && (
+        <Note>
+          <strong>Safe to delete:</strong> every song from this recording is already a karaoke song in your Library (or hidden). Deleting the recording frees {s.bytes ? formatBytes(s.bytes) : "its space"}; your karaoke songs, their guide vocals and practice
+          history stay.
+        </Note>
+      )}
       {asking && (
-        <ConfirmDialog skin={skin} title={`Delete the recording of ${s.created}?`} confirmLabel="Delete for good" onConfirm={remove} onCancel={() => setAsking(false)}>
+        <ConfirmDialog skin={skin} title={`Delete the recording of ${s.created}?`} confirmLabel="Delete the recording" onConfirm={remove} onCancel={() => setAsking(false)}>
           <p>
-            Its {s.songs.length === 1 ? "song file" : `${s.songs.length} song files`}
-            {s.excluded.length > 0 ? " and the parts not used as songs" : ""} are deleted for good; this cannot be undone.
+            This deletes only the recorded audio: {s.songs.length === 1 ? "its song file" : `its ${s.songs.length} song files`}
+            {s.excluded.length > 0 ? " and the parts not used as songs" : ""}
+            {s.bytes ? `, ${formatBytes(s.bytes)}` : ""}. It cannot be undone.
           </p>
-          <p>Karaoke songs you already made from it stay in your Library.</p>
+          <p>Karaoke songs are separate files in your Library with their own copy of the music and the singer's voice, so deleting a recording never removes a karaoke song and the guide vocals keep working.</p>
+          {notMade > 0 && (
+            <p>
+              <strong>
+                {notMade} song{notMade === 1 ? " has" : "s have"} not been made into a karaoke song yet
+              </strong>
+              : after deleting, {notMade === 1 ? "it" : "they"} can no longer be made.
+            </p>
+          )}
         </ConfirmDialog>
       )}
       {shown.length > 0 && (
@@ -464,6 +537,7 @@ export function Recorder({ skin = false }: { skin?: boolean }) {
   const jobs = useApp((s) => s.studio?.queue) ?? [];
   const [hidden, setHidden] = useState<Set<string>>(rememberedHidden);
   const [showDone, setShowDone] = useState(() => remembered("showFinished", "0") === "1");
+  const [clearing, setClearing] = useState(false);
   const studioOk = useApp((s) => s.info?.capabilities.studio.available ?? false);
   const [busy, setBusy] = useState(false);
   const [playerId, setPlayerId] = useState("");
@@ -566,6 +640,18 @@ export function Recorder({ skin = false }: { skin?: boolean }) {
   const doneSongs = views.reduce((n, v) => n + v.rows.filter(isDone).length, 0);
   const active = showDone ? views : views.filter((v) => !v.finished);
   const finished = showDone ? [] : views.filter((v) => v.finished);
+  const finishedBytes = finished.reduce((n, v) => n + (v.s.bytes ?? 0), 0);
+  const clearFinished = async () => {
+    try {
+      await getApiSync().recorderPreviewStop?.();
+      for (const v of finished) await getApiSync().recorderSessionDelete?.(v.s.folder);
+    } catch (err) {
+      toast(errorMessage(err), "error");
+    } finally {
+      setClearing(false);
+      await refreshRecordingSessions();
+    }
+  };
 
   return (
     <div class="recorder">
@@ -780,18 +866,53 @@ export function Recorder({ skin = false }: { skin?: boolean }) {
           )}
           <ul class="rec-sessions__list">
             {active.map((v) => (
-              <SessionItem key={v.s.folder} s={v.s} rows={v.rows} showDone={showDone} studioOk={studioOk} skin={skin} onMake={setMaking} onHide={(song, on) => hide(v.s, song, on)} />
+              <SessionItem
+                key={v.s.folder}
+                s={v.s}
+                rows={v.rows}
+                showDone={showDone}
+                finished={v.finished}
+                studioOk={studioOk}
+                skin={skin}
+                onMake={setMaking}
+                onHide={(song, on) => hide(v.s, song, on)}
+              />
             ))}
           </ul>
           {finished.length > 0 && (
             <details class="rec-sessions__finished">
-              <summary>Finished sessions ({finished.length}): every song made into a karaoke song or hidden</summary>
+              <summary>
+                Finished sessions ({finished.length}): every song made into a karaoke song or hidden · safe to delete
+                {finishedBytes > 0 ? `, ${formatBytes(finishedBytes)}` : ""}
+              </summary>
+              {getApiSync().recorderSessionDelete && (
+                <div class="row rec-sessions__clear">
+                  <button type="button" class="button button--small rec-sessions__delete-finished" onClick={() => setClearing(true)}>
+                    Delete all finished recordings{finishedBytes > 0 ? ` (${formatBytes(finishedBytes)})` : ""}
+                  </button>
+                </div>
+              )}
               <ul class="rec-sessions__list">
                 {finished.map((v) => (
-                  <SessionItem key={v.s.folder} s={v.s} rows={v.rows} showDone studioOk={studioOk} skin={skin} onMake={setMaking} onHide={(song, on) => hide(v.s, song, on)} />
+                  <SessionItem key={v.s.folder} s={v.s} rows={v.rows} showDone finished studioOk={studioOk} skin={skin} onMake={setMaking} onHide={(song, on) => hide(v.s, song, on)} />
                 ))}
               </ul>
             </details>
+          )}
+          {clearing && (
+            <ConfirmDialog
+              skin={skin}
+              title={`Delete ${finished.length} finished recording${finished.length === 1 ? "" : "s"}?`}
+              confirmLabel="Delete the recordings"
+              onConfirm={clearFinished}
+              onCancel={() => setClearing(false)}
+            >
+              <p>
+                Every song in {finished.length === 1 ? "it" : "them"} is already a karaoke song in your Library (or hidden). This deletes only the recorded audio
+                {finishedBytes > 0 ? `, freeing ${formatBytes(finishedBytes)}` : ""}. It cannot be undone.
+              </p>
+              <p>Karaoke songs are separate files in your Library with their own copy of the music and the singer's voice, so deleting a recording never removes a karaoke song and the guide vocals keep working.</p>
+            </ConfirmDialog>
           )}
         </Section>
       )}
@@ -800,18 +921,14 @@ export function Recorder({ skin = false }: { skin?: boolean }) {
         {recordings.length === 0 && <p>No recordings yet.</p>}
         <ul class="recordings__list">
           {recordings.map((r) => (
-            <li key={r.path} class="recordings__item">
-              <span class="recordings__name">{r.name}</span>
-              <span class="recordings__meta">
-                {formatTime(r.duration_s)} · {formatRate(r.sample_rate)} · {r.channels} ch · {formatBytes(r.bytes)}
-              </span>
-              {r.clipped && <span class="title-strip__badge title-strip__badge--warn">Clipped</span>}
-              {studioOk && (
-                <button type="button" class="button button--small" onClick={() => addToStudio([r.path])}>
-                  Make a karaoke song from this
-                </button>
-              )}
-            </li>
+            <RecordingItem
+              key={r.path}
+              r={r}
+              made={library.some((x) => !x.error && x.source != null && x.source.file_name === r.name && Math.abs(x.source.seconds - r.duration_s) <= SAME_LENGTH_S)}
+              studioOk={studioOk}
+              skin={skin}
+              onMake={() => addToStudio([r.path])}
+            />
           ))}
         </ul>
       </Section>
