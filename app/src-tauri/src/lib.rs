@@ -272,7 +272,7 @@ fn setup(
         engine,
         renderer: Arc::new(EngineRenderer),
         studio: studio_cfg,
-        demo_song: find_demo_song(app.handle()),
+        demo_song: find_demo_song(app.handle(), exe.as_deref(), &layout),
         slot_save_delay: Duration::from_millis(1000),
         webview_env_ignored,
     });
@@ -327,16 +327,37 @@ fn setup(
 }
 
 /// The bundled demo song: a Tauri resource (`resources/demo-song.jksong`), or the
-/// generated fixture in the source tree on a developer machine.
-fn find_demo_song(app: &AppHandle) -> Option<PathBuf> {
-    let bundled = app
-        .path()
-        .resource_dir()
-        .ok()
-        .map(|d| d.join("resources").join("demo-song.jksong"));
-    let source_tree = crate::portable::SOURCE_DIR
-        .map(|d| Path::new(d).join("../../tests/fixtures/generated/demo-song.jksong"));
-    bundled.into_iter().chain(source_tree).find(|p| p.is_file())
+/// generated fixture in the source tree on a developer machine. Tauri's
+/// `resource_dir()` can fail on a translocated Mac app, so the resources folder is also
+/// worked out from the executable and the portable root
+/// ([`portable::resource_candidates`]). The log says which file was used, or where
+/// it looked.
+fn find_demo_song(app: &AppHandle, exe: Option<&Path>, layout: &DataLayout) -> Option<PathBuf> {
+    const NAME: &str = "demo-song.jksong";
+    let mut tried: Vec<PathBuf> = Vec::new();
+    match app.path().resource_dir() {
+        Ok(d) => tried.push(d.join(portable::RESOURCES_DIR).join(NAME)),
+        Err(e) => applog::info(&format!("demo song: Tauri's resource folder is unavailable ({e})")),
+    }
+    if let Some(exe) = exe {
+        for p in portable::resource_candidates(exe, layout.portable_root.as_deref(), portable::Platform::current(), NAME) {
+            if !tried.contains(&p) {
+                tried.push(p);
+            }
+        }
+    }
+    tried.extend(
+        crate::portable::SOURCE_DIR.map(|d| Path::new(d).join("../../tests/fixtures/generated").join(NAME)),
+    );
+    let found = tried.iter().find(|p| p.is_file()).cloned();
+    match &found {
+        Some(p) => applog::info(&format!("demo song: {}", p.display())),
+        None => {
+            let list: Vec<String> = tried.iter().map(|p| p.display().to_string()).collect();
+            applog::warn(&format!("demo song: not found; looked at {}", list.join(" | ")));
+        }
+    }
+    found
 }
 
 /// Creates the main window. The web view profile goes where `DataLayout` says:

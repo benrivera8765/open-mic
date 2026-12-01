@@ -208,6 +208,60 @@ pub fn is_translocated(exe: &Path) -> bool {
     exe.to_string_lossy().contains("/AppTranslocation/")
 }
 
+/// Folder of the app's own bundled files (Tauri `bundle.resources`): next to the exe on
+/// Windows, `Contents/Resources/resources` inside the Mac bundle.
+pub const RESOURCES_DIR: &str = "resources";
+
+/// Where the bundled file `resources/<name>` may be, besides Tauri's `resource_dir()`,
+/// in the order to try.
+///
+/// Tauri's `resource_dir()` fails on macOS when the executable's path runs through a
+/// symlink anywhere (its starting-binary guard in tauri-utils), and App Translocation
+/// can start the app from such a path. On the owner's MacBook (29 Nov 2026,
+/// translocated) the self-check reported the demo song missing although the bundle held
+/// it. So the folder is also worked out here:
+///
+/// * from the executable path as started, then with symlinks resolved:
+///   `<exe dir>/resources` on Windows, `<bundle>/Contents/Resources/resources` on macOS;
+/// * on macOS with a known portable root (the folder chosen while translocated): every
+///   `<root>/Mac/*.app` bundle, so a translocated copy still reads the real app's files.
+pub fn resource_candidates(exe: &Path, portable_root: Option<&Path>, platform: Platform, name: &str) -> Vec<PathBuf> {
+    let in_bundle = |exe: &Path| -> Option<PathBuf> {
+        let dir = exe.parent()?;
+        let res = match platform {
+            Platform::Windows => dir.join(RESOURCES_DIR),
+            Platform::MacOs => dir.parent()?.join("Resources").join(RESOURCES_DIR),
+        };
+        Some(res.join(name))
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    in_bundle(exe).into_iter().for_each(&mut push);
+    if let Ok(real) = std::fs::canonicalize(exe) {
+        in_bundle(&real).into_iter().for_each(&mut push);
+    }
+    if platform == Platform::MacOs
+        && let Some(root) = portable_root
+    {
+        let mut apps: Vec<PathBuf> = std::fs::read_dir(root.join(MAC_APP_DIR))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension() == Some(OsStr::new("app")))
+            .collect();
+        apps.sort();
+        for app in apps {
+            push(app.join("Contents").join("Resources").join(RESOURCES_DIR).join(name));
+        }
+    }
+    out
+}
+
 /// File (in the per-user app data folder, macOS only) remembering which folder the
 /// user picked as the stick's root while the app was translocated. It is the only
 /// thing the app ever writes outside the portable root, and only on macOS after the
@@ -638,6 +692,64 @@ mod tests {
         assert!(!is_translocated(Path::new(
             "/Volumes/STICK/Mac/Open Mic.app/Contents/MacOS/Open Mic"
         )));
+    }
+
+    #[test]
+    fn bundled_resources_are_found_without_tauri() {
+        const NAME: &str = "demo-song.jksong";
+        let found = |c: &[PathBuf]| c.iter().find(|p| p.is_file()).cloned();
+        // Mac bundle on the stick: Contents/Resources/resources, first.
+        let root = scratch("res-mac");
+        let bundle = root.join("Mac/Open Mic.app");
+        let exe = bundle.join("Contents/MacOS/Open Mic");
+        touch(&exe);
+        let demo = bundle.join("Contents/Resources/resources").join(NAME);
+        touch(&demo);
+        let c = resource_candidates(&exe, None, Platform::MacOs, NAME);
+        assert_eq!(c[0], demo);
+        assert!(found(&c).is_some());
+        // Translocated: the exe's own folder is not there, but the chosen root's app is.
+        // Anything in Mac/ that is not an .app bundle is ignored.
+        fs::create_dir_all(root.join("Mac/notes")).unwrap();
+        let moved = Path::new("/private/var/folders/xy/T/AppTranslocation/1234-ABCD/d/Open Mic.app/Contents/MacOS/Open Mic");
+        let c = resource_candidates(moved, Some(&root), Platform::MacOs, NAME);
+        assert_eq!(found(&c), Some(demo.clone()));
+        assert!(!c.iter().any(|p| p.starts_with(root.join("Mac/notes"))));
+        // No root known: nothing to find.
+        assert_eq!(found(&resource_candidates(moved, None, Platform::MacOs, NAME)), None);
+        // Windows: resources next to the exe; no bundle search.
+        let win = scratch("res-win");
+        let exe = win.join("Windows/Open Mic.exe");
+        touch(&exe);
+        let res = win.join("Windows/resources").join(NAME);
+        touch(&res);
+        let c = resource_candidates(&exe, Some(&win), Platform::Windows, NAME);
+        assert_eq!(c[0], res);
+        for d in [root, win] {
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    /// The case Tauri gives up on: the app started through a symlinked folder (macOS
+    /// `/var` and `/tmp` are symlinks). The resolved path is tried as well.
+    #[cfg(unix)]
+    #[test]
+    fn bundled_resources_are_found_through_a_symlinked_path() {
+        const NAME: &str = "demo-song.jksong";
+        let real = scratch("res-link-real");
+        let exe = real.join("Open Mic.app/Contents/MacOS/Open Mic");
+        touch(&exe);
+        let demo = real.join("Open Mic.app/Contents/Resources/resources").join(NAME);
+        touch(&demo);
+        let link = scratch("res-link");
+        fs::remove_dir_all(&link).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let via_link = link.join("Open Mic.app/Contents/MacOS/Open Mic");
+        let c = resource_candidates(&via_link, None, Platform::MacOs, NAME);
+        assert!(c.iter().any(|p| p.is_file()), "{c:?}");
+        assert!(c.contains(&fs::canonicalize(&demo).unwrap()), "{c:?}");
+        fs::remove_file(&link).unwrap();
+        fs::remove_dir_all(real).unwrap();
     }
 
     #[test]

@@ -14,12 +14,14 @@
 #      code signature and every binary's minimum macOS on the stick copy.
 #   3. Approves Screen Recording for the stick copy in the runner's TCC database
 #      (scripts/ci-grant-screen-capture.sh; CI only), so the recorder can be tested.
-#   4. Launches the app from the stick three times:
+#   4. Launches the app from the stick four times:
 #        a. the real self-check (WORK_ORDER 4.10), headless and silent
 #           (`--selfcheck --silent`: digital silence, never an audible tone), started
 #           as the executable directly, which gives the exit code;
 #        b. the same self-check through LaunchServices (`open`), like a double-click;
-#        c. the UI smoke test (`--smoke-test`: the web view renders, smoke-test.json).
+#        c. the UI smoke test (`--smoke-test`: the web view renders, smoke-test.json);
+#        d. the self-check again, started through a symlinked folder (as App
+#           Translocation can start it): the bundled resources must still be found.
 #      The app writes its reports into <stick>/Settings/ and quits by itself. Each
 #      self-check report is judged by scripts/ci-selfcheck-verdict.sh.
 #   5. Collects the reports, crash logs and recent log lines into OUT_DIR.
@@ -213,6 +215,23 @@ echo "::endgroup::"
 note "launch b (self-check, open -W from exFAT): open exit $code_b"
 if [ "$code_b" -eq 124 ]; then judge_selfcheck launch-open 124; else judge_selfcheck launch-open -; fi
 pkill -f "$stick_app/Contents/MacOS/$exe_name" 2>/dev/null || true
+
+# Launch d: started through a symlinked folder. macOS App Translocation can start the
+# app from such a path (/var is a symlink), and Tauri's resource_dir() refuses any
+# executable path with a symlink in it: on the owner's MacBook (29 Nov 2026) the
+# self-check then reported the bundled demo song missing. The app must still find it.
+echo "::group::launch d: self-check through a symlinked folder (like a translocated start)"
+rm -rf "$mnt/Settings"; mkdir -p "$mnt/Settings"
+link_dir="$(mktemp -d)/stick-link"
+ln -s "$mnt" "$link_dir"
+# shellcheck disable=SC2086
+run_with_timeout "$timeout_s" "$link_dir/Mac/$name/Contents/MacOS/$exe_name" $selfcheck_args > "$out/launch-symlink.log" 2>&1
+code_d=$?
+cat "$out/launch-symlink.log"
+echo "::endgroup::"
+note "launch d (self-check through a symlinked folder): exit $code_d"
+judge_selfcheck launch-symlink "$code_d"
+rm -f "$link_dir"
 
 if [ -n "$smoke_args" ]; then
     echo "::group::launch c: UI smoke test, executable directly from exFAT"

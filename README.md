@@ -142,6 +142,8 @@ Open `Mac/Open Mic.app` from the stick.
   to open it?"* After that it opens normally. Alternative: *System Settings > Privacy &
   Security*, scroll down, **Open Anyway**. If the app then asks where your songs are,
   choose the stick (macOS ran it from a hidden copy; `docs/MAC.md` section 6 explains).
+  To stop macOS doing that, quit the app and run this once in Terminal (with your own
+  folder): `xattr -dr com.apple.quarantine "/Volumes/STICK/Mac/Open Mic.app"`.
 - **The recorder needs the "Screen Recording" permission.** macOS gives apps the
   computer's sound only through its screen-capture service, so the first time you record,
   macOS asks whether *"Open Mic" would like to record this computer's screen and audio*.

@@ -454,7 +454,7 @@ fn check_demo_song(core: &Core, tmp: &Path) -> Item {
         return item(
             "Demo song",
             false,
-            "The bundled demo song (resources/demo-song.jksong) is missing from this copy of the app. Copy the app folder again from a complete build.",
+            "The bundled demo song (resources/demo-song.jksong) was not found in this copy of the app. Copy the app folder again from a complete build. (Settings/logs/app.log lists where the app looked.)",
         );
     };
     let song = match jk_format::SongFile::open(&demo) {
