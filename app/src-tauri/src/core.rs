@@ -563,6 +563,24 @@ impl Core {
         self.edit_user_state(song_id, move |s| s.lyrics_override = Some(lyrics.clone()))
     }
 
+    /// `lyrics_singers` (D-289): who sings each line of the effective lyrics now
+    /// (`{ count, per_line }`, D-287), or with `find` the voice split into two singers,
+    /// for the owner to check in the lyrics editor and save.
+    pub fn lyrics_singers(&self, song_id: &str, find: bool) -> ApiResult<Value> {
+        let path = self.library.resolve(song_id)?;
+        let per: Vec<u8> = if find {
+            jk_guide::find_singers(&path).map_err(|e| ApiError::new("singers_failed", format!("Could not tell the singers apart: {}.", e.message)))?
+        } else {
+            match jk_guide::current_singers(&path) {
+                Ok(Some((_, p))) => p,
+                Ok(None) => Vec::new(),
+                Err(e) => return Err(ApiError::new("singers_failed", e.message)),
+            }
+        };
+        let count = if per.iter().any(|&s| s & 2 != 0) { 2 } else { 1 };
+        Ok(serde_json::json!({ "count": count, "per_line": per }))
+    }
+
     /// `lyrics_reset`: removes the override (the Studio's lyrics are used again).
     pub fn lyrics_reset(&self, song_id: &str) -> ApiResult<()> {
         self.edit_user_state(song_id, |s| s.lyrics_override = None)

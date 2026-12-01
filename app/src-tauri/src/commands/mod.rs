@@ -61,6 +61,7 @@ macro_rules! all_commands {
             $crate::commands::library_purge,
             $crate::commands::lyrics_save,
             $crate::commands::lyrics_reset,
+            $crate::commands::lyrics_singers,
             $crate::commands::metadata_save,
             $crate::commands::export_backing,
             $crate::commands::export_cancel,

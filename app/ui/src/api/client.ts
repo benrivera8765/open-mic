@@ -117,6 +117,8 @@ export interface Api {
   // 6. Sync editor and metadata
   lyricsSave(songId: string, lyrics: Lyrics): Promise<void>;
   lyricsReset(songId: string): Promise<void>;
+  /** D-289: who sings each line now, or with `find` the voice split into two singers. */
+  lyricsSingers?(songId: string, find: boolean): Promise<{ count: number; per_line: number[] }>;
   metadataSave(songId: string, changes: MetadataChanges): Promise<void>;
   studioRealign(songId: string, text: string, anchors: RealignAnchor[]): Promise<Lyrics>;
   // 7. Export
@@ -292,6 +294,7 @@ export class TauriApi implements Api {
   settingsSet = (changes: AppSettingsChanges) => call<AppSettings>("settings_set", { changes });
   lyricsSave = (song_id: string, lyrics: Lyrics) => call<void>("lyrics_save", { song_id, lyrics });
   lyricsReset = (song_id: string) => call<void>("lyrics_reset", { song_id });
+  lyricsSingers = (song_id: string, find: boolean) => call<{ count: number; per_line: number[] }>("lyrics_singers", { song_id, find });
   metadataSave = (song_id: string, changes: MetadataChanges) =>
     call<void>("metadata_save", { song_id, [ARG_NAMES.metadata_save]: changes });
   studioRealign = (song_id: string, text: string, anchors: RealignAnchor[]) =>

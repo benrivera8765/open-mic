@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! What the singer detector (singers.rs, D-287) decides for each song, from the song's
-//! own lead stem and stored pitch curve: separation, the second voice's share, how
-//! much the lines come in runs, the decision, and the line-by-line singers as digits.
-//! Never prints lyrics.
+//! The singer detector's figures for each song (singers.rs, D-287, D-289), from the
+//! song's own lead stem and stored pitch curve, one line per song: C when the credits
+//! name several performers; sung lines; the split's separation, second voice's share,
+//! runs and BIC gain; the median pitch gap between the voices (semitones); the same
+//! split on timbre with the pitch's linear effect removed (res: separation, share,
+//! runs, agreement with the split); and on timbre alone (mf). Never prints lyrics.
 //!
 //! cargo run --release -p jk-guide --example singer_stats -- <song.jksong>...
 
@@ -59,10 +61,72 @@ fn main() {
         let hop = f64::from(curve.hop_us) / 1e6;
         let d = singers::from_voice(&a.samples, a.sample_rate, &midi, hop, &lines, true);
         let decided = singers::from_voice(&a.samples, a.sample_rate, &midi, hop, &lines, several);
-        let digits: String = d.per_line.iter().map(|x| char::from(b'0' + x)).collect();
+        let feats = singers::line_features(&a.samples, a.sample_rate, &midi, hop, &lines);
+        let used: Vec<usize> = (0..lines.len()).filter(|&i| feats[i].is_some()).collect();
+        if used.len() < 8 {
+            println!("{name:<44} few lines");
+            continue;
+        }
+        let fr: Vec<usize> = used.iter().map(|&i| feats[i].as_ref().unwrap().1).collect();
+        let raw: Vec<Vec<f64>> = used.iter().map(|&i| feats[i].as_ref().unwrap().0.clone()).collect();
+        let pitch: Vec<f64> = raw.iter().map(|v| v[12]).collect();
+        // Main split (as from_voice).
+        let mut x = raw.clone();
+        singers::standardise(&mut x);
+        for v in &mut x {
+            v[12] *= 1.5;
+        }
+        let (sep, share, runs, lab, first) = split(&x, &fr);
+        let med = |g: bool| {
+            let mut v: Vec<f64> = pitch.iter().zip(&lab).filter(|(_, l)| (**l == first) == g).map(|(p, _)| *p).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            if v.is_empty() { 0.0 } else { v[v.len() / 2] }
+        };
+        let gap = med(false) - med(true);
+        // Timbre with the pitch's linear effect removed.
+        let n = raw.len() as f64;
+        let pm = pitch.iter().sum::<f64>() / n;
+        let pv = pitch.iter().map(|p| (p - pm).powi(2)).sum::<f64>() / n;
+        let mut t: Vec<Vec<f64>> = vec![vec![0.0; 12]; raw.len()];
+        for j in 0..12 {
+            let ym = raw.iter().map(|v| v[j]).sum::<f64>() / n;
+            let cov = raw.iter().zip(&pitch).map(|(v, p)| (v[j] - ym) * (p - pm)).sum::<f64>() / n;
+            let b = if pv > 1e-9 { cov / pv } else { 0.0 };
+            for (k, v) in raw.iter().enumerate() {
+                t[k][j] = v[j] - ym - b * (pitch[k] - pm);
+            }
+        }
+        singers::standardise(&mut t);
+        let (tsep, tshare, truns, tlab, _) = split(&t, &fr);
+        let same = lab.iter().zip(&tlab).filter(|(a, b)| a == b).count() as f64 / n;
+        let agree = same.max(1.0 - same);
+        let mut m: Vec<Vec<f64>> = raw.iter().map(|v| v[..12].to_vec()).collect();
+        singers::standardise(&mut m);
+        let (msep, mshare, mruns, _, _) = split(&m, &fr);
         println!(
-            "{name}\n  credits several: {several}; lines used {}; separation {:.2}; share {:.2}; runs {:.2}; if credited: {} singer(s); decided: {}\n  {}",
-            d.lines_used, d.separation, d.share, d.runs, d.count, decided.count, if d.count == 2 { digits } else { String::new() }
+            "{:<44} {} {:>3} | {:.2} {:.2} {:.2} b{:+.2} | gap {:+5.1} | res {:.2} {:.2} {:.2} ag{:.2} | mf {:.2} {:.2} {:.2}",
+            name.chars().take(44).collect::<String>(),
+            if several { "C" } else { "-" },
+            used.len(),
+            sep, share, runs, d.bic_gain, gap, tsep, tshare, truns, agree, msep, mshare, mruns
         );
+        let _ = decided;
     }
+}
+
+/// 2-means split: (separation, share of the smaller voice by lines, runs, labels, first).
+fn split(x: &[Vec<f64>], frames: &[usize]) -> (f64, f64, f64, Vec<usize>, usize) {
+    let (labels, c) = singers::two_means(x);
+    let d = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(p, q)| (p - q) * (p - q)).sum::<f64>().sqrt();
+    let between = d(&c[0], &c[1]);
+    let spread = (x.iter().zip(&labels).map(|(v, &l)| d(v, &c[l]).powi(2)).sum::<f64>() / x.len() as f64).sqrt();
+    let sep = if spread > 0.0 { between / spread } else { 0.0 };
+    let mut f = [0usize; 2];
+    for (k, &l) in labels.iter().enumerate() {
+        f[l] += frames[k];
+    }
+    let first = if f[0] >= f[1] { 0 } else { 1 };
+    let share = labels.iter().filter(|&&l| l != first).count() as f64 / labels.len() as f64;
+    let runs = labels.windows(2).filter(|w| w[0] == w[1]).count() as f64 / (labels.len() - 1).max(1) as f64;
+    (sep, share, runs, labels, first)
 }

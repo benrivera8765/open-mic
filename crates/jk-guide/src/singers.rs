@@ -147,6 +147,19 @@ pub fn line_masks(doc: &GuideDoc, lyrics: Option<&Lyrics>) -> (u8, Vec<u8>) {
 /// 16 kHz); `midi`: the pitch curve every `hop_s` seconds (0 = unvoiced) on the same
 /// time line; `several`: the credits name more than one performer.
 pub fn from_voice(samples: &[f32], rate: f64, midi: &[f32], hop_s: f64, lines: &[LineSpan], several: bool) -> Singers {
+    split(samples, rate, midi, hop_s, lines, Some(several))
+}
+
+/// The same split when the owner says the song has two singers (D-289): no gate, the
+/// two groups are always two singers as long as there are enough sung lines. The voice
+/// alone cannot tell an uncredited second singer (Merry Clayton in "Gimme Shelter")
+/// from one singer's falsetto or chorus register, so this runs only when asked.
+pub fn split_voice(samples: &[f32], rate: f64, midi: &[f32], hop_s: f64, lines: &[LineSpan]) -> Singers {
+    split(samples, rate, midi, hop_s, lines, None)
+}
+
+/// `gate`: Some(credits name several performers) applies the duet rules; None skips them.
+fn split(samples: &[f32], rate: f64, midi: &[f32], hop_s: f64, lines: &[LineSpan], gate: Option<bool>) -> Singers {
     let n = lines.len();
     let feats = line_features(samples, rate, midi, hop_s, lines);
     let used: Vec<usize> = (0..n).filter(|&i| feats[i].is_some()).collect();
@@ -178,7 +191,10 @@ pub fn from_voice(samples: &[f32], rate: f64, midi: &[f32], hop_s: f64, lines: &
     let axis: Vec<f64> = c[1].iter().zip(&c[0]).map(|(p, q)| p - q).collect();
     let proj: Vec<f64> = x.iter().map(|v| v.iter().zip(&axis).map(|(p, q)| p * q).sum()).collect();
     let bic_gain = bic_gain(&proj);
-    let duet = several && bic_gain >= MIN_BIC_GAIN && separation >= MIN_SEPARATION && share >= MIN_SHARE && runs >= MIN_RUNS;
+    let duet = match gate {
+        None => small > 0,
+        Some(several) => several && bic_gain >= MIN_BIC_GAIN && separation >= MIN_SEPARATION && share >= MIN_SHARE && runs >= MIN_RUNS,
+    };
     let mut out = Singers { count: 1, per_line: vec![1; n], source: "single", separation, share, runs, lines_used: used.len(), bic_gain };
     if !duet {
         return out;
@@ -270,7 +286,8 @@ fn bic_gain(v: &[f64]) -> f64 {
 }
 
 /// Per line: (features: 12 mean cepstra + median MIDI, voiced frames), or None.
-fn line_features(samples: &[f32], rate: f64, midi: &[f32], hop_s: f64, lines: &[LineSpan]) -> Vec<Option<(Vec<f64>, usize)>> {
+#[doc(hidden)]
+pub fn line_features(samples: &[f32], rate: f64, midi: &[f32], hop_s: f64, lines: &[LineSpan]) -> Vec<Option<(Vec<f64>, usize)>> {
     let mf = Mfcc::new(rate);
     lines
         .iter()
@@ -306,7 +323,8 @@ fn line_features(samples: &[f32], rate: f64, midi: &[f32], hop_s: f64, lines: &[
 }
 
 /// Z-scores every column (a constant column becomes 0).
-fn standardise(x: &mut [Vec<f64>]) {
+#[doc(hidden)]
+pub fn standardise(x: &mut [Vec<f64>]) {
     let dims = x[0].len();
     for j in 0..dims {
         let n = x.len() as f64;
@@ -320,7 +338,8 @@ fn standardise(x: &mut [Vec<f64>]) {
 
 /// 2-means from several deterministic starts (each of the points farthest from the
 /// mean against the point farthest from it); the lowest within-group sum wins.
-fn two_means(x: &[Vec<f64>]) -> (Vec<usize>, [Vec<f64>; 2]) {
+#[doc(hidden)]
+pub fn two_means(x: &[Vec<f64>]) -> (Vec<usize>, [Vec<f64>; 2]) {
     let d2 = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(p, q)| (p - q) * (p - q)).sum::<f64>();
     let dims = x[0].len();
     let zero = vec![0.0; dims];
@@ -507,6 +526,9 @@ mod tests {
         // Not credited to several performers: one singer.
         let one = from_voice(&s, RATE, &m, HOP, &l, false);
         assert_eq!((one.count, one.per_line.iter().all(|&x| x == 1)), (1, true));
+        // The owner says there are two (D-289): the same split, credits or not.
+        let asked = split_voice(&s, RATE, &m, HOP, &l);
+        assert_eq!((asked.count, &asked.per_line), (2, &d.per_line));
     }
 
     #[test]

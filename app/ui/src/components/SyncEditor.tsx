@@ -281,7 +281,16 @@ function TapAlong({ d, line, onDone, onCancel }: { d: Draft; line: number; onDon
   );
 }
 
-function LineRow({ d, i, selected, onSelect, apply }: { d: Draft; i: number; selected: boolean; onSelect: () => void; apply: (next: Lyrics, anchor?: number) => void }) {
+/**
+ * Who sings each line as the editor shows it (D-287, D-289): the lines' own values when
+ * any line has one, else the song's current split (the guide's voice split), else 1.
+ */
+function shownSingers(lyrics: Lyrics, current: number[] | null): number[] {
+  const own = lyrics.lines.some((x) => typeof x.singer === "number");
+  return lyrics.lines.map((x, i) => (typeof x.singer === "number" ? x.singer : !own && current?.length === lyrics.lines.length ? current[i] : 1));
+}
+
+function LineRow({ d, i, selected, onSelect, apply, current }: { d: Draft; i: number; selected: boolean; onSelect: () => void; apply: (next: Lyrics, anchor?: number) => void; current: number[] | null }) {
   const l = d.lyrics.lines[i];
   const [text, setText] = useState(lineText(l));
   const duration = useApp((s) => s.song?.summary.duration_s ?? 0);
@@ -323,10 +332,12 @@ function LineRow({ d, i, selected, onSelect, apply }: { d: Draft; i: number; sel
         <select
           class="sync__line-singer"
           aria-label={`Who sings line ${i + 1}`}
-          value={String(typeof l.singer === "number" ? l.singer : 1)}
+          value={String(shownSingers(d.lyrics, current)[i])}
           onChange={(e) => {
             const v = Number((e.currentTarget as HTMLSelectElement).value);
-            apply({ ...d.lyrics, lines: d.lyrics.lines.map((x, j) => (j === i ? { ...x, singer: v } : x)) }, i);
+            // Every line keeps the singer it showed (a voice split is not lost).
+            const shown = shownSingers(d.lyrics, current);
+            apply({ ...d.lyrics, lines: d.lyrics.lines.map((x, j) => ({ ...x, singer: j === i ? v : shown[j] })) }, i);
           }}
         >
           <option value="1">Singer 1</option>
@@ -350,6 +361,22 @@ export function SyncEditor() {
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const problems = useMemo(() => (d ? validateLyrics(d.lyrics, song?.summary.duration_s) : []), [d?.lyrics]);
+  // Who sings each saved line now (D-289), so the singer menus show a voice split.
+  const [current, setCurrent] = useState<number[] | null>(null);
+  const songId = song?.summary.song_id;
+  useEffect(() => {
+    setCurrent(null);
+    const api = getApiSync();
+    if (!songId || !api.lyricsSingers) return;
+    let live = true;
+    api.lyricsSingers(songId, false).then(
+      (r) => live && setCurrent(r.per_line),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [songId, song?.lyrics]);
 
   if (!song || !st || !ui) {
     return (
@@ -377,6 +404,30 @@ export function SyncEditor() {
       toast("Re-aligned. Check it, then save.");
     } catch (err) {
       toast(`Re-align failed: ${errorMessage(err)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // D-289: the owner says there are two singers; split the lines by voice to check.
+  const findSinger = async () => {
+    const api = getApiSync();
+    if (!api.lyricsSingers) return;
+    setBusy("Listening for two singers…");
+    try {
+      const r = await api.lyricsSingers(song.summary.song_id, true);
+      if (r.per_line.length !== d.lyrics.lines.length) {
+        toast("Save your changes to the lines first, then try again.", "error");
+      } else if (r.count < 2) {
+        toast("Could not hear a second singer. Mark their lines with the Singer menus.", "error");
+      } else {
+        apply({ ...d.lyrics, lines: d.lyrics.lines.map((x, j) => ({ ...x, singer: r.per_line[j] })) });
+        const two = r.per_line.filter((v) => v === 2).length;
+        const both = r.per_line.filter((v) => v === 3).length;
+        toast(`Singer 2 on ${two} line${two === 1 ? "" : "s"}${both ? `, both on ${both}` : ""}. Check them with ▶ Play, fix any with the Singer menus, then save.`);
+      }
+    } catch (err) {
+      toast(errorMessage(err), "error");
     } finally {
       setBusy(null);
     }
@@ -435,7 +486,7 @@ export function SyncEditor() {
         )}
         <ol class="sync__lines">
           {d.lyrics.lines.map((_, i) => (
-            <LineRow key={i} d={d} i={i} selected={i === selected} onSelect={() => setSelected(i)} apply={apply} />
+            <LineRow key={i} d={d} i={i} selected={i === selected} onSelect={() => setSelected(i)} apply={apply} current={current} />
           ))}
         </ol>
       </Section>
@@ -461,6 +512,11 @@ export function SyncEditor() {
             </button>
           ) : (
             <span class="hint">Re-aligning needs the Studio (a Windows computer with an NVIDIA card). The manual tools work everywhere.</span>
+          )}
+          {getApiSync().lyricsSingers && (
+            <button type="button" class="button" disabled={busy !== null} onClick={() => void findSinger()} title="Two people sing this song: split the lines between them by voice. Check the result, then save.">
+              Find the second singer
+            </button>
           )}
           <button type="button" class="button button--primary" disabled={busy !== null || problems.length > 0 || !d.dirty} onClick={() => void save()}>
             Save into the song

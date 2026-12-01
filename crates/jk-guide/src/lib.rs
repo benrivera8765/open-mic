@@ -537,6 +537,62 @@ pub fn build_for_song(path: &Path, cfg: &GuideConfig, app: &GuideApp, ctl: &mut 
     Ok(Built { doc, curve, seconds })
 }
 
+/// Who sings each line of the song's effective lyrics now (D-287): the lyrics' own
+/// values, else the guide's voice split, else everyone is the first singer. `None` when
+/// the song has no lyrics.
+pub fn current_singers(path: &Path) -> Result<Option<(u8, Vec<u8>)>, GuideError> {
+    let song = SongFile::open(path).map_err(|e| read_error(&e))?;
+    let Some(lyrics) = song.effective_lyrics().ok().flatten() else { return Ok(None) };
+    let doc = file_state(&song).1;
+    Ok(Some(match doc {
+        Some(d) => singers::line_masks(&d, Some(&lyrics)),
+        None => singers::from_lyrics(&singers::lyric_values(&lyrics)).map(|s| (s.count, s.per_line)).unwrap_or((1, vec![1; lyrics.lines.len()])),
+    }))
+}
+
+/// "Find the second singer" (D-289): splits the effective lyrics' lines between two
+/// voices with no duet rule (the owner says there are two), from the lead stem and the
+/// guide's stored pitch curve. One mask per line; all 1 when too few lines are sung.
+pub fn find_singers(path: &Path) -> Result<Vec<u8>, GuideError> {
+    let song = SongFile::open(path).map_err(|e| read_error(&e))?;
+    let lyrics = song.effective_lyrics().ok().flatten().ok_or_else(|| GuideError::damaged("the song has no lyrics"))?;
+    let (stem, _) = lead_of(&song)?;
+    let curve = match jk_format::guide::read_guide(&song) {
+        Ok(Some((_, Some(c)))) => c,
+        _ => return Err(GuideError::damaged("the song has no practice data yet; open it in Practice once")),
+    };
+    let hop = f64::from(curve.hop_us) / 1e6;
+    let midi = curve
+        .fields
+        .iter()
+        .find(|f| &f.tag == b"MIDI")
+        .map(|f| f.values.clone())
+        .ok_or_else(|| GuideError::damaged("the practice data has no pitch curve"))?;
+    let reader = song.chunk_reader(&stem.chunk).map_err(|e| read_error(&e))?;
+    let mut dec = jk_format::decode::StemDecoder::new(reader, false).map_err(|e| GuideError::damaged(e.to_string()))?;
+    let ch = dec.channels.max(1);
+    let rate = dec.sample_rate;
+    let scale = stem.gain / 2f64.powi(dec.bits_per_sample as i32 - 1) / ch as f64;
+    let mut mono: Vec<f32> = Vec::with_capacity(song.manifest().duration_frames as usize);
+    let mut block = Vec::new();
+    while let Some((_, frames)) = dec.next_block(&mut block).map_err(|e| GuideError::damaged(e.to_string()))? {
+        for f in 0..frames {
+            let s: i64 = block[f * ch..(f + 1) * ch].iter().map(|&x| x as i64).sum();
+            mono.push((s as f64 * scale) as f32);
+        }
+    }
+    let a = jk_pitch::guide::prepare(&mono, 1, rate);
+    drop(mono);
+    let off = song.effective_settings().lyrics_offset_ms as f64 / 1000.0;
+    let spans: Vec<singers::LineSpan> = lyrics
+        .lines
+        .iter()
+        .zip(lyrics.backing_words())
+        .map(|(ln, b)| singers::LineSpan { start: ln.start + off, end: ln.end + off, skip: ln.words.is_empty() || (!b.is_empty() && b.iter().all(|&x| x)) })
+        .collect();
+    Ok(singers::split_voice(&a.samples, a.sample_rate, &midi, hop, &spans).per_line)
+}
+
 /// Step 2: writes the temporary file (the song may keep playing meanwhile).
 pub fn prepare_write(path: &Path, built: &Built, ctl: &mut RewriteControl<'_>) -> Result<PreparedGuide, GuideError> {
     let chunks = built.chunks();

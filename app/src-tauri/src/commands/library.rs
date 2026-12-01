@@ -95,6 +95,13 @@ pub async fn lyrics_save(state: State<'_, AppState>, song_id: String, lyrics: Va
     blocking(move || core.lyrics_save(&song_id, lyrics)).await
 }
 
+/// `lyrics_singers(song_id, find)` (D-289).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn lyrics_singers(state: State<'_, AppState>, song_id: String, find: bool) -> ApiResult<Value> {
+    let core = state.core.clone();
+    blocking(move || core.lyrics_singers(&song_id, find)).await
+}
+
 /// `lyrics_reset(song_id)`.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn lyrics_reset(state: State<'_, AppState>, song_id: String) -> ApiResult<()> {

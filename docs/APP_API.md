@@ -361,6 +361,11 @@ nothing. Saves are debounced about 300 ms; an unreadable file is kept as
 ## 6. Sync editor and metadata
 
 - `lyrics_save(song_id, lyrics: Lyrics)` - stores `lyrics_override` in the song's slot.
+- `lyrics_singers(song_id, find: boolean) -> { count: 1 | 2; per_line: (1 | 2 | 3)[] }` (D-289):
+  who sings each line of the effective lyrics now (the lyrics' own `singer` values, else the
+  guide's voice split, else 1), or with `find` the voice split into two singers with no
+  duet rule, for the lyrics editor to show; nothing is saved (the editor saves the lines'
+  `singer` values with `lyrics_save`). Needs the song's practice data (`singers_failed`).
 - `lyrics_reset(song_id)` - removes the override. There is no command that returns
   the original lyrics; the UI reloads the song (`song_load`) to get them.
 - `metadata_save(song_id, metadata: { title?, artist?, album? })` - stores
