@@ -15,6 +15,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  DuplicateGroup,
   ApiError,
   ApiEventName,
   ApiEvents,
@@ -94,6 +95,8 @@ export interface Api {
   /** Moves songs to Deleted songs (the loaded one is stopped and closed first). */
   libraryDelete(songIds: string[]): Promise<DeleteResult>;
   libraryDeletedList(): Promise<DeletedList>;
+  /** D-290: copies, remixes and covers of songs already in the library. */
+  libraryDuplicates?(): Promise<{ groups: DuplicateGroup[] }>;
   /** Back to their places in the Library (a free name next to it when taken). */
   libraryRestore(deletedIds: string[]): Promise<RestoreResult>;
   /** Deletes for good: some songs, or "all" (empties Deleted songs). Cannot be undone. */
@@ -276,6 +279,7 @@ export class TauriApi implements Api {
   songCover = (song_id: string, max_px: number) => call<CoverResult>("song_cover", { song_id, max_px });
   libraryDelete = (song_ids: string[]) => call<DeleteResult>("library_delete", { song_ids });
   libraryDeletedList = () => call<DeletedList>("library_deleted_list");
+  libraryDuplicates = () => call<{ groups: DuplicateGroup[] }>("library_duplicates");
   libraryRestore = (deleted_ids: string[]) => call<RestoreResult>("library_restore", { deleted_ids });
   libraryPurge = (which: string[] | "all") =>
     call<PurgeResult>("library_purge", which === "all" ? { all: true } : { deleted_ids: which });

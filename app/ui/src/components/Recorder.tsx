@@ -28,6 +28,12 @@
 // and the choice to show them are remembered on this computer.
 // More hooks: .rec-sessions__toolbar, .rec-sessions__finished, .rec-song--made,
 // .rec-song__badge--made, .rec-song__badge--queued, .rec-song__hide, .rec-song__sing.
+//
+// Pick and choose (owner, 2026-12-03; DECISIONS D-291: "pick and choose which songs ...
+// to make a karaoke version of so you dont have to do all or nothing"): every song not
+// made yet and not in the Studio has a tick box (.rec-song__pick); with songs ticked the
+// session's main button makes just those (.rec-session__make-ticked).
+
 import { useEffect, useState } from "preact/hooks";
 import type { MediaPlayer, RecordedSong, Recording, RecorderStatus, RecordingSession, SongSummary, StudioJob } from "../api/types";
 import { errorMessage } from "../api/client";
@@ -265,11 +271,14 @@ function SongRow({
   studioOk,
   onMake,
   onHide,
+  pick,
 }: {
   row: RowState;
   studioOk: boolean;
   onMake: (songs: RecordedSong[]) => void;
   onHide: (song: RecordedSong, hide: boolean) => void;
+  /** D-291: ticked to be made with the others ticked (undefined: cannot be made now). */
+  pick?: { ticked: boolean; toggle: () => void };
 }) {
   const { song, made, queued, hidden } = row;
   const hint = cutHint(song);
@@ -277,6 +286,7 @@ function SongRow({
   const badge = made ? { text: "Made", kind: "made" } : queued ? { text: "In the Studio", kind: "queued" } : { text: STATUS_TEXT[song.status], kind: song.status };
   return (
     <li class={`rec-song rec-song--${song.status}${made ? " rec-song--made" : ""}${hidden ? " rec-song--hidden" : ""}`}>
+      {pick && <input type="checkbox" class="rec-song__pick" checked={pick.ticked} onChange={pick.toggle} aria-label={`Choose ${label} to make a karaoke song`} />}
       <CoverThumb path={song.cover_path} />
       <div class="rec-song__text">
         <span class="rec-song__title">
@@ -406,6 +416,8 @@ function SessionItem({
 }) {
   const [busy, setBusy] = useState(false);
   const [asking, setAsking] = useState(false);
+  // D-291: the songs ticked to make (by path); only songs that can be made now count.
+  const [picked, setPicked] = useState<Set<string>>(new Set());
   const canDelete = s.state !== "recording" && s.state !== "splitting";
   const remove = async () => {
     try {
@@ -426,6 +438,15 @@ function SessionItem({
   const shown = showDone ? rows : rows.filter((r) => !isDone(r));
   const canSplit = s.master_present && (s.state === "kept_master" || s.state === "failed" || s.state === "stopped");
   const makeAll = () => onMake(complete);
+  const pickable = (r: RowState) => studioOk && !r.made && !r.queued;
+  const tickedSongs = rows.filter((r) => pickable(r) && picked.has(r.song.path)).map((r) => r.song);
+  const togglePick = (path: string) =>
+    setPicked((p) => {
+      const n = new Set(p);
+      if (n.has(path)) n.delete(path);
+      else n.add(path);
+      return n;
+    });
   const splitAgain = async () => {
     setBusy(true);
     try {
@@ -454,10 +475,24 @@ function SessionItem({
       {s.state === "splitting" && <Progress value={s.progress ?? 0} label={`Splitting ${s.created}`} class="rec-session__progress" />}
       {s.message && <Note kind={s.state === "failed" ? "error" : "warn"}>{s.message}</Note>}
       <div class="row rec-session__actions">
-        {studioOk && complete.length > 0 && (
-          <button type="button" class="button button--primary button--small rec-session__make-all" disabled={busy} onClick={() => void makeAll()}>
-            Make karaoke songs from all complete songs ({complete.length})
-          </button>
+        {tickedSongs.length > 0 ? (
+          <>
+            <button type="button" class="button button--primary button--small rec-session__make-ticked" disabled={busy} onClick={() => onMake(tickedSongs)}>
+              Make karaoke songs from the ticked songs ({tickedSongs.length})
+            </button>
+            <button type="button" class="button button--small rec-session__untick" onClick={() => setPicked(new Set())}>
+              Untick all
+            </button>
+          </>
+        ) : (
+          <>
+            {studioOk && complete.length > 0 && (
+              <button type="button" class="button button--primary button--small rec-session__make-all" disabled={busy} onClick={() => void makeAll()}>
+                Make karaoke songs from all complete songs ({complete.length})
+              </button>
+            )}
+            {studioOk && rows.filter((r) => pickable(r) && (showDone || !isDone(r))).length > 1 && <span class="rec-session__pick-hint">or tick just the songs you want</span>}
+          </>
         )}
         {canSplit && (
           <button type="button" class="button button--small" disabled={busy} onClick={() => void splitAgain()}>
@@ -497,7 +532,14 @@ function SessionItem({
       {shown.length > 0 && (
         <ul class="rec-session__songs">
           {shown.map((r) => (
-            <SongRow key={r.song.path} row={r} studioOk={studioOk} onMake={onMake} onHide={onHide} />
+            <SongRow
+              key={r.song.path}
+              row={r}
+              studioOk={studioOk}
+              onMake={onMake}
+              onHide={onHide}
+              pick={pickable(r) ? { ticked: picked.has(r.song.path), toggle: () => togglePick(r.song.path) } : undefined}
+            />
           ))}
         </ul>
       )}

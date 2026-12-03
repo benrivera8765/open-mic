@@ -15,6 +15,7 @@ pub mod commands;
 pub mod core;
 pub mod debounce;
 pub mod deleted;
+pub mod duplicates;
 pub mod engine;
 pub mod error;
 pub mod events;

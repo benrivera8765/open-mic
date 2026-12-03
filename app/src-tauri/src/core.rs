@@ -420,6 +420,19 @@ impl Core {
         Ok(list)
     }
 
+    /// `library_duplicates` (D-290): copies, remixes and covers of songs already in the
+    /// library, each group with the song to keep first and the others ticked to delete.
+    /// Only songs that share a title with another are opened (for their lyrics).
+    pub fn library_duplicates(&self) -> ApiResult<crate::duplicates::Duplicates> {
+        let list = self.library.list()?;
+        Ok(crate::duplicates::find(&list.songs, |id| {
+            let path = self.library.resolve(id).ok()?;
+            let lyrics = jk_format::SongFile::open(&path).ok()?.effective_lyrics().ok().flatten()?;
+            let words = crate::duplicates::lyric_words(&lyrics);
+            (!words.is_empty()).then_some(words)
+        }))
+    }
+
     /// `library_deleted_list`.
     pub fn library_deleted_list(&self) -> DeletedList {
         self.deleted.list()

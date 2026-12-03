@@ -2232,6 +2232,52 @@ button.title-strip:hover {
   padding-left: 1.25rem;
 }
 
+/* Duplicates (D-290): each song's copies, the ones to delete ticked. */
+.duplicates__group {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 0.4rem 0.8rem 0.6rem;
+  display: grid;
+  gap: 0.35rem;
+}
+.duplicates__group legend {
+  font-weight: 600;
+  padding: 0 0.3rem;
+}
+.duplicates__copy {
+  display: grid;
+  grid-template-columns: auto 1fr auto auto;
+  align-items: center;
+  gap: 0.6rem;
+  cursor: pointer;
+}
+.duplicates__name {
+  display: grid;
+  min-width: 0;
+}
+.duplicates__meta {
+  font-size: 0.85em;
+  opacity: 0.75;
+}
+.duplicates__fate {
+  min-width: 3.5em;
+  text-align: right;
+  font-weight: 600;
+}
+.duplicates__copy--ticked .duplicates__fate {
+  color: var(--danger, #ff6b6b);
+}
+.rec-song__pick {
+  flex: none;
+  width: 1.15rem;
+  height: 1.15rem;
+}
+.rec-session__pick-hint {
+  align-self: center;
+  font-size: 0.9em;
+  opacity: 0.75;
+}
+
 /* Lyrics for songs about to be made (owner 2026-11-22): the Recorder's dialog and the queue. */
 .confirm:has(.make-songs__list) {
   width: min(44rem, 94vw);

@@ -41,6 +41,13 @@ pub async fn library_delete(
     blocking(move || core.library_delete(&list)).await
 }
 
+/// `library_duplicates() -> { groups }` (D-290).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn library_duplicates(state: State<'_, AppState>) -> ApiResult<crate::duplicates::Duplicates> {
+    let core = state.core.clone();
+    blocking(move || core.library_duplicates()).await
+}
+
 /// `library_deleted_list() -> DeletedList`.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn library_deleted_list(state: State<'_, AppState>) -> ApiResult<DeletedList> {

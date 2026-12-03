@@ -33,7 +33,8 @@
 // practice screen comes later (WO2 Stage 4).
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { DeletedSong, GuideStatus, LibrarySort, SongSummary } from "../api/types";
+import type { DeletedSong, DuplicateGroup, DuplicateVersion, GuideStatus, LibrarySort, SongSummary } from "../api/types";
+import { errorMessage } from "../api/client";
 import { formatBytes, formatTime, selectionCode } from "../lib/format";
 import { keyShort, pitchClass, signed } from "../lib/keys";
 import {
@@ -53,6 +54,7 @@ import {
   setModal,
   songLabel,
   store,
+  toast,
   useApp,
 } from "../state/app";
 import { Select } from "./common";
@@ -381,6 +383,80 @@ const SORTS: { value: LibrarySort; label: string }[] = [
   { value: "key", label: "Key" },
 ];
 
+// ---------------------------------------------------------------------------
+// Duplicates (owner, 2026-12-03; DECISIONS D-290): "delete songs that there are
+// duplicates of, and make sure that remixes and covers of songs are deleted". The core
+// groups the copies of each song (src-tauri/src/duplicates.rs); the copies to delete are
+// ticked, one copy of each song always stays, and deleting moves them to Deleted songs.
+// Hooks: .library__duplicates, .duplicates__group, .duplicates__copy, .duplicates__badge.
+// ---------------------------------------------------------------------------
+
+const VERSION_TEXT: Record<DuplicateVersion, string> = {
+  original: "Original",
+  copy: "Extra copy",
+  remix: "Remix",
+  cover: "Cover",
+  live: "Live version",
+  other_version: "Other version",
+  other_artist: "Another artist's version",
+};
+
+function DuplicatesDialog({ groups, skin, onClose }: { groups: DuplicateGroup[]; skin: boolean; onClose: () => void }) {
+  const songs = useApp((s) => s.library?.songs) ?? [];
+  const byId = new Map(songs.map((s) => [s.song_id, s]));
+  const shown = groups.map((g) => g.songs.filter((c) => byId.has(c.song_id))).filter((g) => g.length > 1);
+  const [ticked, setTicked] = useState<Set<string>>(() => new Set(groups.flatMap((g) => g.songs.filter((c) => c.delete).map((c) => c.song_id))));
+  const chosen = shown.flatMap((g) => g.filter((c) => ticked.has(c.song_id)).map((c) => c.song_id));
+  const toggle = (id: string) =>
+    setTicked((t) => {
+      const n = new Set(t);
+      if (n.has(id)) n.delete(id);
+      else n.add(id);
+      return n;
+    });
+  return (
+    <ConfirmDialog
+      skin={skin}
+      title={shown.length === 1 ? "1 song is in the library more than once" : `${shown.length} songs are in the library more than once`}
+      confirmLabel={chosen.length === 1 ? "Delete 1 copy" : `Delete ${chosen.length} copies`}
+      onConfirm={async () => {
+        if (chosen.length > 0) await deleteSongs(chosen);
+        onClose();
+      }}
+      onCancel={onClose}
+    >
+      <p>The ticked copies move to Deleted songs, where you can still restore them. Untick any you want to keep; one copy of every song always stays.</p>
+      <div class="make-songs__list duplicates__list">
+        {shown.map((g) => {
+          const staying = g.filter((c) => !ticked.has(c.song_id)).length;
+          const first = byId.get(g[0].song_id)!;
+          return (
+            <fieldset key={g[0].song_id} class="duplicates__group">
+              <legend>{songLabel(first)}</legend>
+              {g.map((c) => {
+                const s = byId.get(c.song_id)!;
+                const on = ticked.has(c.song_id);
+                const meta = [s.album, formatTime(s.duration_s), s.practice_best ? "practised" : "", s.lyrics_checked ? "lyrics checked" : ""].filter(Boolean).join(" · ");
+                return (
+                  <label key={c.song_id} class={`duplicates__copy${on ? " duplicates__copy--ticked" : ""}`} title={c.song_id}>
+                    <input type="checkbox" checked={on} disabled={!on && staying === 1} onChange={() => toggle(c.song_id)} aria-label={`Delete ${songLabel(s)} (${VERSION_TEXT[c.version]})`} />
+                    <span class="duplicates__name">
+                      {songLabel(s)}
+                      <span class="duplicates__meta">{meta}</span>
+                    </span>
+                    <span class={`title-strip__badge duplicates__badge duplicates__badge--${c.version}`}>{VERSION_TEXT[c.version]}</span>
+                    <span class="duplicates__fate">{on ? "Delete" : "Keep"}</span>
+                  </label>
+                );
+              })}
+            </fieldset>
+          );
+        })}
+      </div>
+    </ConfirmDialog>
+  );
+}
+
 /** What the confirmation dialog is asking about. */
 type Ask = { kind: "delete"; ids: string[] } | { kind: "purge"; ids: string[] } | { kind: "empty" };
 
@@ -687,6 +763,22 @@ export function Library({ skin = false }: { skin?: boolean }) {
   const [picking, setPicking] = useState(false);
   const [ticked, setTicked] = useState<Set<string>>(new Set());
   const [ask, setAsk] = useState<Ask | null>(null);
+  const [dups, setDups] = useState<DuplicateGroup[] | null>(null);
+  const [findingDups, setFindingDups] = useState(false);
+  const findDuplicates = async () => {
+    const api = getApiSync();
+    if (!api.libraryDuplicates || findingDups) return;
+    setFindingDups(true);
+    try {
+      const r = await api.libraryDuplicates();
+      if (r.groups.length === 0) toast("No duplicates: every song is in the library once.");
+      else setDups(r.groups);
+    } catch (err) {
+      toast(errorMessage(err), "error");
+    } finally {
+      setFindingDups(false);
+    }
+  };
   const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -891,9 +983,26 @@ export function Library({ skin = false }: { skin?: boolean }) {
         Select
       </button>
     ));
+  const dupToggle =
+    view === "songs" &&
+    !picking &&
+    songs.length > 1 &&
+    getApiSync().libraryDuplicates &&
+    (skin ? (
+      <PlateButton size="sm" class="library__duplicates" label={findingDups ? "Looking…" : "Duplicates"} title="Find extra copies, remixes and covers of songs you already have" disabled={findingDups} onClick={() => void findDuplicates()} />
+    ) : (
+      <button type="button" class="button library__duplicates" disabled={findingDups} onClick={() => void findDuplicates()} title="Find extra copies, remixes and covers of songs you already have">
+        {findingDups ? "Looking…" : "Duplicates"}
+      </button>
+    ));
   const pickFor = (s: SongSummary): Picking | undefined => (picking ? { ticked: ticked.has(s.song_id), toggle: () => toggle(s.song_id) } : undefined);
   const askDelete = (s: SongSummary) => setAsk({ kind: "delete", ids: [s.song_id] });
-  const dialog = ask && <AskDialog ask={ask} skin={skin} onDone={finishAsk} />;
+  const dialog = (
+    <>
+      {ask && <AskDialog ask={ask} skin={skin} onDone={finishAsk} />}
+      {dups && <DuplicatesDialog groups={dups} skin={skin} onClose={() => setDups(null)} />}
+    </>
+  );
 
   if (skin) {
     return (
@@ -919,6 +1028,7 @@ export function Library({ skin = false }: { skin?: boolean }) {
             <PlateButton size="sm" class="library__rescan" label={loading ? "Reading…" : "Rescan"} title="Read the Library folder again" disabled={loading} onClick={() => void refreshLibrary()} />
           )}
           {view === "songs" && !picking && <PracticeAll skin songs={songs} />}
+          {dupToggle}
           {selectToggle}
           {viewSwitch}
           {space}
@@ -961,6 +1071,7 @@ export function Library({ skin = false }: { skin?: boolean }) {
         )}
         {view === "songs" && !picking && <PracticeAll skin={false} songs={songs} />}
         {selectBar}
+        {dupToggle}
         {selectToggle}
         {viewSwitch}
         {space}

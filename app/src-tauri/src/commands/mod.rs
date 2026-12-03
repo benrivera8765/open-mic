@@ -56,6 +56,7 @@ macro_rules! all_commands {
             $crate::commands::library_list,
             $crate::commands::song_cover,
             $crate::commands::library_delete,
+            $crate::commands::library_duplicates,
             $crate::commands::library_deleted_list,
             $crate::commands::library_restore,
             $crate::commands::library_purge,

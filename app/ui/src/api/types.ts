@@ -192,6 +192,14 @@ export interface DeleteResult {
   unloaded: string | null;
 }
 
+/** D-290: what one copy in a group of duplicates is. */
+export type DuplicateVersion = "original" | "copy" | "remix" | "cover" | "live" | "other_version" | "other_artist";
+
+/** `library_duplicates` (D-290): the song to keep first, then the copies ticked to delete. */
+export interface DuplicateGroup {
+  songs: { song_id: string; version: DuplicateVersion; delete: boolean }[];
+}
+
 export interface RestoreResult {
   restored: { deleted_id: string; song_id: string }[];
   failed: DeleteFailure[];

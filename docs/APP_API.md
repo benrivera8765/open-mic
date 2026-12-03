@@ -125,6 +125,12 @@ recordings and exports are never touched.
   `player_set` save is written into it), and `unloaded` names it; `player_state` is then
   `empty`. A file another program holds open is not moved (`in_use`, plain message).
 - `library_deleted_list() -> DeletedList`, newest first.
+- `library_duplicates() -> { groups: { songs: { song_id, version, delete }[] }[] }` (D-290):
+  songs in the library more than once (the same recording made twice, remixes, covers,
+  live and other versions of a song that is there). Each group lists the copy to keep
+  first (`version: "original"`, `delete: false`), then the others with `delete: true` and
+  `version` one of `copy`, `remix`, `cover`, `live`, `other_version`, `other_artist`.
+  Nothing is deleted: the Library deletes the ticked copies with `library_delete`.
 - `library_restore(deleted_ids: string[]) -> RestoreResult` (or one `deleted_id`): back to
   the original place (missing folders are made again), or, when that place is taken now,
   to a free name next to it (`Title (2).jksong`; names are compared without letter case).

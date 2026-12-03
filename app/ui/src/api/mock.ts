@@ -42,6 +42,7 @@
 import type { Api, Unsubscribe } from "./client";
 import { coverDataUrl, DEFAULT_SONG_SETTINGS, demoLibrary, type DemoSong, fillerSongs, promoSong, promoSongData } from "./demo";
 import type {
+  DuplicateGroup,
   ApiError,
   ApiEventName,
   ApiEvents,
@@ -803,6 +804,23 @@ export class MockApi implements Api {
   private deletedChanged(): void {
     this.emit("library://deleted", this.deletedListNow());
     this.emit("library://changed", null);
+  }
+
+  /** D-290, simplified: the same artist and title, with " - ..." and brackets dropped. */
+  libraryDuplicates(): Promise<{ groups: DuplicateGroup[] }> {
+    const base = (t: string) => t.split(" - ")[0].replace(/\s*[([].*?[)\]]/g, "").trim().toLowerCase();
+    const by = new Map<string, SongSummary[]>();
+    for (const s of this.songs.map((x) => this.summaryOf(x))) {
+      const k = `${s.artist.toLowerCase()}|${base(s.title)}`;
+      by.set(k, [...(by.get(k) ?? []), s]);
+    }
+    const groups: DuplicateGroup[] = [...by.values()]
+      .filter((g) => g.length > 1)
+      .map((g) => {
+        const sorted = [...g].sort((a, b) => Number(/remix/i.test(a.title)) - Number(/remix/i.test(b.title)) || a.song_id.localeCompare(b.song_id));
+        return { songs: sorted.map((s, i) => ({ song_id: s.song_id, version: i === 0 ? "original" : /remix/i.test(s.title) ? "remix" : "copy", delete: i > 0 })) };
+      });
+    return this.reply({ groups });
   }
 
   libraryDelete(songIds: string[]): Promise<DeleteResult> {
