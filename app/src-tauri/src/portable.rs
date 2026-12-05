@@ -33,6 +33,11 @@
 //! `~/Library/Application Support/<bundle id>/root.txt`, the only file the app ever
 //! writes outside the stick. Until a folder is chosen, the few settings go to a
 //! temporary folder ([`DataMode::Translocated`]).
+//!
+//! The same remembered folder is used when the app is not inside its Open Mic folder at
+//! all (D-292: the owner dragged Open Mic.app into Applications and the library came up
+//! empty). Without a remembered folder such an app runs in [`DataMode::User`], and the
+//! UI offers to choose the folder ([`DataLayout::choosable`]).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -262,10 +267,10 @@ pub fn resource_candidates(exe: &Path, portable_root: Option<&Path>, platform: P
     out
 }
 
-/// File (in the per-user app data folder, macOS only) remembering which folder the
-/// user picked as the stick's root while the app was translocated. It is the only
-/// thing the app ever writes outside the portable root, and only on macOS after the
-/// user chose a folder (documented in app/README.md).
+/// File (in the per-user app data folder) remembering which folder the user picked as
+/// the Open Mic folder, while the app was translocated or running from outside that
+/// folder (D-292). It is the only thing the app ever writes outside the portable root,
+/// and only after the user chose a folder (documented in app/README.md).
 pub const ROOT_CHOICE_FILE: &str = "root.txt";
 
 /// Reads a remembered root choice and checks it still looks like a stick.
@@ -275,7 +280,7 @@ pub fn read_root_choice(user_data_dir: &Path) -> Option<PathBuf> {
     (root.is_absolute() && looks_like_stick_root(&root, None)).then_some(root)
 }
 
-/// Saves the user's choice of root (macOS translocation only).
+/// Saves the user's choice of root (translocated, or the app outside its folder).
 pub fn write_root_choice(user_data_dir: &Path, root: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(user_data_dir)?;
     crate::fs_atomic::write_atomic(
@@ -343,6 +348,11 @@ pub struct DataLayout {
     /// Plain-language reason for the mode, shown in the UI and diagnostics.
     pub reason: String,
     pub translocated: bool,
+    /// True when the app is not inside its Open Mic folder (translocated, user mode, or
+    /// running from the remembered `root.txt` folder): the user may choose, or change,
+    /// the folder (`root_choose`). False when the folder was found next to the app and
+    /// in developer mode.
+    pub choosable: bool,
 }
 
 impl DataLayout {
@@ -367,6 +377,7 @@ impl DataLayout {
             webview_data_dir,
             reason,
             translocated,
+            choosable: translocated,
         }
     }
 
@@ -426,13 +437,28 @@ impl DataLayout {
             ));
         }
         let user = user_data_dir().ok_or("the per-user app data folder could not be determined")?;
-        Ok(Self::new(
+        // The app is somewhere else (Applications, say): use the Open Mic folder the
+        // user chose earlier, if it is still there (D-292).
+        if let Some(root) = read_root_choice(&user) {
+            let mut l = Self::new(
+                DataMode::Portable,
+                Some(root.clone()),
+                root,
+                "the app is not inside its Open Mic folder; using the Open Mic folder you chose".into(),
+                false,
+            );
+            l.choosable = true;
+            return Ok(l);
+        }
+        let mut l = Self::new(
             DataMode::User,
             None,
             user,
             "no portable layout found next to the app".into(),
             false,
-        ))
+        );
+        l.choosable = true;
+        Ok(l)
     }
 
     /// The folders under the data root (docs/APP_API.md `AppInfo.paths`).
@@ -753,6 +779,36 @@ mod tests {
     }
 
     #[test]
+    fn an_app_outside_its_folder_uses_the_remembered_folder_or_offers_a_choice() {
+        // D-292: Open Mic.app dragged into Applications; the songs stay in the Open Mic folder.
+        let exe = Path::new("/Applications/Open Mic.app/Contents/MacOS/Open Mic");
+        let user = scratch("outside-user");
+        let user_dir = user.join("org.jukeoke.app");
+        let l = DataLayout::detect(exe, None, || Some(user_dir.clone())).unwrap();
+        assert_eq!(l.mode, DataMode::User);
+        assert!(l.choosable, "the UI offers to choose the Open Mic folder");
+        assert!(!l.translocated);
+        let folder = scratch("outside-folder");
+        fs::create_dir_all(folder.join("Library")).unwrap();
+        write_root_choice(&user_dir, &folder).unwrap();
+        let l = DataLayout::detect(exe, None, || Some(user_dir.clone())).unwrap();
+        assert_eq!(l.mode, DataMode::Portable);
+        assert!(l.choosable && !l.translocated);
+        assert_eq!(l.portable_root.as_deref(), Some(folder.as_path()));
+        assert_eq!(l.paths().library, folder.join("Library"));
+        assert_eq!(l.paths().logs, folder.join("Settings").join("logs"));
+        // Developer mode still wins over the remembered folder.
+        let l = DataLayout::detect(exe, Some(PathBuf::from("/dev-folder")), || Some(user_dir.clone())).unwrap();
+        assert_eq!(l.mode, DataMode::Dev);
+        assert!(!l.choosable);
+        // A remembered folder that has gone away is not used.
+        fs::remove_dir_all(&folder).unwrap();
+        let l = DataLayout::detect(exe, None, || Some(user_dir.clone())).unwrap();
+        assert_eq!(l.mode, DataMode::User);
+        fs::remove_dir_all(user).unwrap();
+    }
+
+    #[test]
     fn detect_prefers_portable_then_dev_then_user() {
         let root = scratch("detect");
         fs::create_dir_all(root.join("Library")).unwrap();
@@ -767,6 +823,7 @@ mod tests {
         let portable =
             DataLayout::detect(&exe, Some(PathBuf::from("/dev-folder")), || None).unwrap();
         assert_eq!(portable.mode, DataMode::Portable);
+        assert!(!portable.choosable, "the folder next to the app needs no choosing");
         assert_eq!(portable.settings_dir, root.join("Settings"));
         if Platform::current() == Platform::Windows {
             assert_eq!(

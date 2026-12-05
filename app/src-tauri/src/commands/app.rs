@@ -100,12 +100,13 @@ pub struct RootChoice {
     pub message: String,
 }
 
-/// Addition to APP_API v1 (macOS translocation, WORK_ORDER trap 2): shows a folder
-/// picker for the stick's main folder, remembers it in
-/// `~/Library/Application Support/<bundle id>/root.txt` and restarts the app.
+/// Addition to APP_API v1 (macOS translocation, WORK_ORDER trap 2; D-292 the app outside
+/// its Open Mic folder): shows a folder picker for the Open Mic folder, remembers it in
+/// `<per-user app data>/root.txt` (`~/Library/Application Support/<bundle id>` on a Mac)
+/// and restarts the app.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn root_choose(app: AppHandle, state: State<'_, AppState>) -> ApiResult<RootChoice> {
-    if !state.core.layout.translocated {
+    if !state.core.layout.choosable {
         return Err(ApiError::new(
             "not_needed",
             "Open Mic can already see its folder; there is nothing to choose.",
@@ -117,7 +118,7 @@ pub async fn root_choose(app: AppHandle, state: State<'_, AppState>) -> ApiResul
         let mut dialog = handle
             .dialog()
             .file()
-            .set_title("Choose the Open Mic stick's main folder (the one with Library and Mac in it)");
+            .set_title("Choose your Open Mic folder (the one with Library and Mac in it)");
         if let Some(w) = crate::main_window(&handle) {
             dialog = dialog.set_parent(&w);
         }
@@ -134,7 +135,7 @@ pub async fn root_choose(app: AppHandle, state: State<'_, AppState>) -> ApiResul
                 ok: false,
                 root: None,
                 message: format!(
-                    "{} does not look like the Open Mic stick: it has no Library folder. Choose the stick's main folder.",
+                    "{} does not look like your Open Mic folder: it has no Library folder. Choose the folder that holds Library and Mac.",
                     picked.display()
                 ),
             });
@@ -145,7 +146,7 @@ pub async fn root_choose(app: AppHandle, state: State<'_, AppState>) -> ApiResul
             .map_err(|e| ApiError::internal(format!("app_local_data_dir: {e}")))?;
         crate::portable::write_root_choice(&user_dir, &root)
             .map_err(|e| ApiError::io("the remembered folder choice", &e))?;
-        crate::applog::info(&format!("translocated: root chosen {}", root.display()));
+        crate::applog::info(&format!("Open Mic folder chosen: {}", root.display()));
         // Restart so every path is set up from the chosen root.
         let h = handle.clone();
         std::thread::spawn(move || {

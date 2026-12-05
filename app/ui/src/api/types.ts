@@ -1161,4 +1161,6 @@ export interface AppInfoAdditions {
   webview_version?: string;
   /** What to tell the user before asking for the stick's folder (macOS translocation). */
   translocation_help?: string | null;
+  /** (D-292) The app is not inside its Open Mic folder: `root_choose` may choose or change it. */
+  folder_choice?: boolean;
 }

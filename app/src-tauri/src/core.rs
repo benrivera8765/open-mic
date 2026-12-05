@@ -92,6 +92,9 @@ pub struct AppInfo {
     pub webview_version: String,
     /// What the UI shows before asking for a stick folder when translocated.
     pub translocation_help: Option<String>,
+    /// (D-292) The app is not inside its Open Mic folder, so the user may choose or
+    /// change that folder with `root_choose`.
+    pub folder_choice: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -354,6 +357,7 @@ impl Core {
             mode_reason: l.reason.clone(),
             webview_version,
             translocation_help: (l.mode == DataMode::Translocated).then(|| TRANSLOCATION_HELP.to_string()),
+            folder_choice: l.choosable,
         }
     }
 

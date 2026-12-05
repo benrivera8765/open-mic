@@ -21,7 +21,7 @@
 // --marker-color.
 import { useEffect, useMemo, useState } from "preact/hooks";
 import type { Api } from "./api/client";
-import type { AppInfo } from "./api/types";
+import type { AppInfo, AppInfoAdditions } from "./api/types";
 import { lookOf } from "./api/defaults";
 import { setFxFps } from "./lib/fxrate";
 import { SkinConsole, useWindowMinimised } from "./components/Jukebox";
@@ -195,13 +195,38 @@ async function mockStartup(search: string): Promise<void> {
 
 /** macOS App Translocation (WORK_ORDER trap 2): explain, and offer to pick the stick's folder. */
 function TranslocationBanner({ api, help }: { api: Api; help: string | null }) {
+  return (
+    <FolderBanner
+      api={api}
+      text={
+        help ??
+        "macOS is running this app from a temporary copy, so it cannot see the folder it came from. Choose the stick's main folder (the one with Library and Mac in it), or follow the first-launch steps in the manual."
+      }
+      button="Choose the stick's folder…"
+    />
+  );
+}
+
+/** D-292: the app is not inside its Open Mic folder (dragged into Applications, say) and
+ *  its own library is empty: offer to choose the Open Mic folder, remembered from then on. */
+function OutsideFolderBanner({ api }: { api: Api }) {
+  const info = useApp((s) => s.info) as (AppInfo & AppInfoAdditions) | null;
+  const empty = useApp((s) => s.library !== null && s.library.songs.length === 0);
+  if (!info || info.translocated || info.mode !== "user" || !info.folder_choice || !empty) return null;
+  return (
+    <FolderBanner
+      api={api}
+      text="Open Mic can't see your songs because the app isn't inside your Open Mic folder (the one with Library and Mac in it). Choose that folder and Open Mic will remember it, wherever the app is."
+      button="Choose your Open Mic folder…"
+    />
+  );
+}
+
+function FolderBanner({ api, text, button }: { api: Api; text: string; button: string }) {
   const [msg, setMsg] = useState<string | null>(null);
   return (
     <div class="banner banner--warn" role="alert">
-      <p>
-        {help ??
-          "macOS is running this app from a temporary copy, so it cannot see the folder it came from. Choose the stick's main folder (the one with Library and Mac in it), or follow the first-launch steps in the manual."}
-      </p>
+      <p>{text}</p>
       {api.rootChoose && (
         <button
           type="button"
@@ -212,7 +237,7 @@ function TranslocationBanner({ api, help }: { api: Api; help: string | null }) {
               .catch((e) => setMsg(errorMessage(e)))
           }
         >
-          Choose the stick's folder…
+          {button}
         </button>
       )}
       {msg && <p>{msg}</p>}
@@ -338,6 +363,7 @@ function SkinApp({ api, info }: { api: Api; info: AppInfo }) {
           <h1 class="visually-hidden">{info.name}</h1>
           {!fullscreen && <SkinNav />}
           {info.translocated && !fullscreen && <TranslocationBanner api={api} help={(info as { translocation_help?: string | null }).translocation_help ?? null} />}
+          {!fullscreen && <OutsideFolderBanner api={api} />}
           <main class="app-main skin-main" id="main" tabIndex={-1}>
             {fullscreen ? <Stage /> : <CurrentScreen screen={screen} skin />}
           </main>
@@ -430,6 +456,7 @@ export function App({ api, scriptStartMs }: { api: Api; scriptStartMs: number })
         </header>
       )}
       {info.translocated && !fullscreen && <TranslocationBanner api={api} help={(info as { translocation_help?: string | null }).translocation_help ?? null} />}
+          {!fullscreen && <OutsideFolderBanner api={api} />}
       <main class="app-main" id="main" tabIndex={-1}>
         {fullscreen ? <Stage /> : <CurrentScreen screen={screen} />}
       </main>

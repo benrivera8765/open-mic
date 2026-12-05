@@ -4,7 +4,7 @@
 // sit, the words and lyrics, the simple lane, how strict, the octave, the timing), timing
 // offsets per output device, and information about this computer.
 // Saved by the core into <root>/Settings/settings.json.
-import type { KeyModeSetting, LookSettings, LyricsDisplay, LyricsMotion, MotionSetting, OctaveMode, RigCheckReport, RigCheckStep, Strictness } from "../api/types";
+import type { AppInfo, AppInfoAdditions, KeyModeSetting, LookSettings, LyricsDisplay, LyricsMotion, MotionSetting, OctaveMode, RigCheckReport, RigCheckStep, Strictness } from "../api/types";
 import { errorMessage } from "../api/client";
 import { DEFAULT_APP_SETTINGS, DEFAULT_PRACTICE_SETTINGS, lookOf, type Theme, THEMES, themeState } from "../api/defaults";
 import { setLatency } from "../state/practice";
@@ -429,6 +429,28 @@ function PracticeSettings() {
   );
 }
 
+/** D-292: the app is not inside its Open Mic folder; choose (or change) the folder it uses. */
+function ChooseFolder() {
+  const [msg, setMsg] = useState<string | null>(null);
+  return (
+    <p class="settings__folder">
+      <button
+        type="button"
+        class="button"
+        onClick={() =>
+          void getApiSync()
+            .rootChoose!()
+            .then((r) => setMsg(r.message))
+            .catch((e) => setMsg(errorMessage(e)))
+        }
+      >
+        Choose your Open Mic folder…
+      </button>
+      {msg && <span> {msg}</span>}
+    </p>
+  );
+}
+
 export function Settings() {
   const settings = useApp((s) => s.settings);
   const info = useApp((s) => s.info);
@@ -627,6 +649,7 @@ export function Settings() {
             </dd>
           </dl>
         </details>
+        {(info as AppInfo & AppInfoAdditions).folder_choice && getApiSync().rootChoose && <ChooseFolder />}
         {info.translocated && (
           <p class="note note--warn">
             macOS is running this app from a temporary copy, so it cannot see the folder it came from. Move the app out of Downloads, or follow the first-launch steps in the manual.

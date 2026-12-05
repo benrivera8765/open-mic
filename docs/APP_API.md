@@ -54,6 +54,7 @@ interface AppInfo {
   mode_reason: string;                             // why that mode was chosen, plain text
   webview_version: string;                         // WebView2 runtime (Windows) or WebKit (macOS) version
   translocation_help: string | null;               // set only in mode "translocated": text to show before root_choose
+  folder_choice: boolean;                          // (D-292) the app is not inside its Open Mic folder: root_choose may choose or change it
 }
 ```
 
@@ -64,10 +65,13 @@ answers, `checking` is true, `available` false and the reason says the check is 
 running.
 
 `root_choose() -> { ok: boolean; root: string | null; message: string }` **(added)**,
-macOS translocation only (WORK_ORDER trap 2): shows a folder picker for the stick's
-main folder (the one holding `Library`), remembers it in
-`~/Library/Application Support/<identifier>/root.txt` and restarts the app. Rejects
-with `not_needed` when the app is not translocated.
+for an app that cannot see its Open Mic folder: macOS translocation (WORK_ORDER trap 2)
+or, since D-292, an app outside that folder (Applications, say). Shows a folder picker
+for the Open Mic folder (the one holding `Library`), remembers it in
+`<per-user app data>/root.txt` (`~/Library/Application Support/<identifier>/root.txt`
+on a Mac) and restarts the app; the remembered folder is used on every later start
+while the app is outside its folder. Rejects with `not_needed` when `folder_choice`
+is false (the folder is next to the app, or developer mode).
 
 Internal commands, not for screens: `ping(text) -> { echo, uptimeMs }` (Stage 0 IPC
 check) and `smoke_report(report)` (only accepted under `--smoke-test`; camelCase

@@ -151,7 +151,7 @@ export interface Api {
   selfcheckRun(userAgent: string, silent?: boolean, lane?: LaneCost | null): Promise<SelfCheckResult>;
 
   // Additions the app core implements beyond APP_API v1 (optional here).
-  /** macOS translocation: native folder picker for the stick's main folder, then restart. */
+  /** Native folder picker for the Open Mic folder, then restart (macOS translocation; D-292 the app outside its folder). */
   rootChoose?(): Promise<{ ok: boolean; root: string | null; message: string }>;
   // 8. Recorder additions (the owner's request of 2026-11-18): the media player link.
   /** The media players Windows knows about (read only). */
