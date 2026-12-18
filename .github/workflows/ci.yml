@@ -231,6 +231,60 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  macos27:
+    name: Mac build on macOS 27 (the owner's MacBook Air)
+    # D-293: the owner's 2022 MacBook Air runs macOS 27. GitHub has no macos-27 label;
+    # its macOS 27 image is the Apple Silicon `xcode-27` runner (changelog 2026-10-15).
+    # Runs the exact app the macOS 15 job built and packaged, unpacked with ditto as the
+    # owner does, through the same launch self-check and ScreenCaptureKit probe.
+    needs: macos
+    if: always() && needs.macos.result != 'cancelled'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Runner environment
+        run: |
+          sw_vers
+          uname -m
+          csrutil status || true
+
+      - name: Download the Mac build from the macOS 15 job
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-results
+          path: built
+
+      - name: Unpack the app and its tools as shipped (ditto keeps permissions and signature)
+        run: |
+          mkdir -p dist/Mac
+          for z in built/*-mac-arm64.zip; do ditto -x -k "$z" dist/Mac; done
+          if [ -f built/mac-tools.zip ]; then ditto -x -k built/mac-tools.zip dist/Mac; fi
+          ls -la dist/Mac dist/Mac/Tools || true
+
+      - name: Audio output device for the self-check (BlackHole only if the runner has none)
+        run: bash scripts/ci-mac-audio-device.sh ci-out/audio
+
+      - name: Launch from an exFAT disk image on macOS 27 (real self-check, --selfcheck --silent)
+        if: ${{ !cancelled() }}
+        run: |
+          name="$(sed -n 's/^[[:space:]]*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' branding.json | head -n 1)"
+          bash scripts/ci-exfat-launch.sh "dist/Mac/$name.app" ci-out/exfat
+
+      - name: First ScreenCaptureKit capture on macOS 27 (sck_probe)
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci-sck-probe.sh ci-out/sck
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos27-results
+          path: ci-out/
+          if-no-files-found: ignore
+          retention-days: 14
+
   compare-renders:
     name: Same audio on Windows and macOS
     needs: [windows, macos]

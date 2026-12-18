@@ -40,6 +40,11 @@ not the runtime behaviour on 13.6.9. To close the gap as far as possible:
 - the app's self-check (WORK_ORDER section 4.10) runs on the real MacBook and writes a
   report the next session reads.
 
+The other end is covered too (D-293): the owner's 2022 MacBook Air runs macOS 27, so
+`ci.yml`'s `macos27` job takes the app the `macos-15` job built, unpacks it with ditto on
+the `xcode-27` image (macOS 27, Apple Silicon) and runs the same exFAT launch self-check
+and ScreenCaptureKit probe there.
+
 Re-check this table when GitHub announces the macOS 15 retirement; `ci.yml` and
 `release.yml` each have the label once (`runs-on: macos-15`; `ci.yml` also names it
 in a comment and in its cache key `macos15-arm64-`).
