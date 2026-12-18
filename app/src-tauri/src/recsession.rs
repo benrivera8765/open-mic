@@ -15,6 +15,11 @@
 //!
 //! A session interrupted by a crash, a closed app or a pulled stick is finished at
 //! the next start ([`Inner::recover_sessions`]).
+//!
+//! With `split_while_recording` (D-295) a cutter thread writes each song as soon as
+//! its cuts are final (jk_recorder::session::split::LiveCutter), adds it to the
+//! session file and announces the session, so the songs can go to the Studio while
+//! the recording goes on. The final split finds those files matching and keeps them.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +56,9 @@ pub struct SessionStartOptions {
     /// Pause the player when the session stops itself after the song limit.
     /// Default true.
     pub pause_player_at_end: Option<bool>,
+    /// D-295: write each song while the session still records, as soon as its cuts
+    /// are final. Default false.
+    pub split_while_recording: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -163,6 +171,8 @@ pub struct SessionRun {
     watch: Mutex<Option<Box<dyn WatchHandle>>>,
     recorder: OnceLock<Arc<Mutex<Option<Recorder>>>>,
     closed: AtomicBool,
+    /// D-295: the thread that writes songs while recording.
+    cutter: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 fn folder_name(dir: &Path) -> String {
@@ -291,6 +301,61 @@ fn fetch_cover(inner: &Arc<Inner>, run: &Arc<SessionRun>, i: usize, track: &jk_r
         }
         run.save(&mut st);
         return;
+    }
+}
+
+/// D-295: every few seconds, write the songs whose cuts are final, add them to the
+/// session file and announce the session. Runs until the session is closed.
+fn cut_while_recording(inner: Arc<Inner>, run: Arc<SessionRun>) {
+    let mut cutter = jk_recorder::session::split::LiveCutter::new();
+    let mut last_error = String::new();
+    loop {
+        for _ in 0..25 {
+            std::thread::sleep(Duration::from_millis(200));
+            if run.closed.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+        let snapshot = {
+            let st = lock(&run.state);
+            SessionFile {
+                markers: st.builder.markers.clone(),
+                ..st.file.clone()
+            }
+        };
+        match cutter.step(&run.dir, &snapshot, &inner.split_settings) {
+            Ok(new) if !new.is_empty() => {
+                {
+                    let mut st = lock(&run.state);
+                    if run.closed.load(Ordering::SeqCst) {
+                        return; // the stop saves the session; the final split finds the files
+                    }
+                    st.file.parts = cutter.parts.clone();
+                    run.save(&mut st);
+                }
+                for (path, _) in &new {
+                    crate::applog::info(&format!("recording session: song ready while recording: {}", path.display()));
+                }
+                inner.emit_session(&run.dir);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let msg = e.to_string();
+                if msg != last_error {
+                    crate::applog::warn(&format!("recording session {}: cutting songs while recording: {msg} (the split at the end does them)", run.dir.display()));
+                    last_error = msg;
+                }
+            }
+        }
+    }
+}
+
+/// Wait for the cutter thread to finish (the session is closed, so it stops within
+/// a moment, after the song it is writing).
+fn join_cutter(run: &SessionRun) {
+    let h = lock(&run.cutter).take();
+    if let Some(h) = h {
+        let _ = h.join();
     }
 }
 
@@ -494,6 +559,7 @@ impl Inner {
             watch: Mutex::new(None),
             recorder: OnceLock::new(),
             closed: AtomicBool::new(false),
+            cutter: Mutex::new(None),
         });
         let rec = match self.start_capture(
             dir.join(MASTER_FILE),
@@ -541,6 +607,15 @@ impl Inner {
                 .name("recorder-session".into())
                 .spawn(move || monitor(me, r));
         }
+        if opts.split_while_recording.unwrap_or(false) {
+            let (me, r) = (Arc::clone(self), Arc::clone(&run));
+            if let Ok(h) = std::thread::Builder::new()
+                .name("recorder-cutter".into())
+                .spawn(move || cut_while_recording(me, r))
+            {
+                *lock(&run.cutter) = Some(h);
+            }
+        }
         let playing = lock(&run.state).status.is_playing();
         let mut note = None;
         if opts.start_player.unwrap_or(true)
@@ -554,10 +629,11 @@ impl Inner {
             ));
         }
         crate::applog::info(&format!(
-            "recording session: started in {} following {} (first buffer: {has_audio}, player {})",
+            "recording session: started in {} following {} (first buffer: {has_audio}, player {}, songs while recording: {})",
             dir.display(),
             player.source_app_id,
-            if playing { "already playing" } else if note.is_none() { "started" } else { "did not start" }
+            if playing { "already playing" } else if note.is_none() { "started" } else { "did not start" },
+            opts.split_while_recording.unwrap_or(false)
         ));
         lock(&self.extra).note = note;
         self.refresh_last();
@@ -581,6 +657,7 @@ impl Inner {
         let watch = lock(&run.watch).take();
         drop(watch);
         let stopped = self.stop_capture();
+        join_cutter(&run);
         let mut note = None;
         if pause_player && let Err(e) = self.media.pause(&run.player.id) {
             note = Some(format!("{} was not paused: {}", run.player.app_name, user_message(&e).1));
@@ -629,6 +706,7 @@ impl Inner {
         run.closed.store(true, Ordering::SeqCst);
         drop(lock(&run.watch).take());
         let stopped = self.stop_capture();
+        join_cutter(&run);
         let mut st = lock(&run.state);
         st.file.state = SessionState::Stopped;
         st.file.stop_reason = Some("app_closed".into());

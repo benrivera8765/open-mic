@@ -6,14 +6,17 @@
 // people to search the internet for lyrics for all songs". On the mock: the session option,
 // the automatic lookup and Studio queueing of a split session (found -> sent with the
 // lyrics, not found -> skipped and marked), and "Find lyrics online for all" in the Make
-// dialog. Lyrics here are made-up words.
+// dialog. Then (same day): "after a song is recorded its sent to the studio and the
+// lyrics are looked up for it so that while its recording its also making other karaoke
+// songs in the studio": the songs written while the session records go at once.
+// Lyrics here are made-up words.
 import { render } from "preact";
 import { afterEach, describe, expect, it } from "vitest";
 import { App } from "../App";
 import { MockApi } from "../api/mock";
 import type { LookupResult, LyricsLookupQuery, StudioSubmitRequest } from "../api/types";
 import { refreshRecordingSessions, store } from "../state/app";
-import { autoMakePending, markAutoMake, noLyricsSongs, timing } from "../state/automake";
+import { autoMakeLive, autoMakePending, markAutoMake, noLyricsSongs, timing } from "../state/automake";
 
 const root = document.createElement("div");
 document.body.appendChild(root);
@@ -67,19 +70,67 @@ async function open(found: (q: LyricsLookupQuery) => boolean): Promise<{ api: Mo
 }
 
 describe("D-294: songs recorded separately go to the Studio by themselves", () => {
-  it("offers the option, on by default, and remembers the session that asked", async () => {
-    await open(() => false);
+  it("offers the options, on by default, and remembers the session that asked", async () => {
+    const { api } = await open(() => false);
+    const started: unknown[] = [];
+    const start = api.recorderSessionStart.bind(api);
+    api.recorderSessionStart = (o) => {
+      started.push(o);
+      return start(o);
+    };
     await until(() => !!q(".recorder__auto-make input"));
     const box = q<HTMLInputElement>(".recorder__auto-make input")!;
     expect(box.checked).toBe(true);
     expect(q(".recorder__auto-make")!.textContent).toMatch(/find each song's lyrics online and send it to the Studio \(songs with no lyrics online are skipped\)/);
+    expect(q<HTMLInputElement>(".recorder__auto-live input")!.checked).toBe(true);
+    expect(q(".recorder__auto-live")!.textContent).toMatch(/while still recording: each song about a minute after it ends/);
     await until(() => !!button("Record songs separately") && !button("Record songs separately")!.hasAttribute("disabled"));
     button("Record songs separately")!.click();
     await until(() => store.get().recorder?.mode === "session");
     await until(() => store.get().recordingSessions.some((x) => x.state === "recording"));
     const folder = store.get().recordingSessions.find((x) => x.state === "recording")!.folder;
     await until(() => autoMakePending(folder));
-    await until(() => /every complete song's lyrics are looked up online/.test(q(".rec-session__auto")?.textContent ?? ""));
+    expect(autoMakeLive(folder)).toBe(true);
+    expect(started).toEqual([expect.objectContaining({ split_while_recording: true })]);
+    await until(() => /about a minute after it ends, while the recording goes on/.test(q(".rec-session__auto")?.textContent ?? ""));
+  });
+
+  it("sends each song while the session still records, and reports once it is split", async () => {
+    const { sent, asked } = await open((query) => query.title === "Morning Light");
+    await until(() => qa(".rec-song").length === 3);
+    const demo = store.get().recordingSessions.find((x) => x.folder === DEMO)!;
+    // The recorder has written the first song; the session goes on.
+    store.set({ recordingSessions: [{ ...demo, state: "recording", songs: demo.songs.slice(0, 1) }] });
+    markAutoMake(DEMO, true);
+    store.set({ recordingSessions: [...store.get().recordingSessions] });
+    await until(() => sent.length === 1);
+    expect(sent[0].metadata.title).toBe("Morning Light");
+    expect(sent[0].lyrics).toEqual({ mode: "text", text: WORDS, lrc: null, source: "online:lrclib" });
+    // The second one is written a few minutes later: no lyrics online, so it is skipped.
+    store.set({ recordingSessions: [{ ...demo, state: "recording", songs: demo.songs.slice(0, 2) }] });
+    await until(() => asked.length === 2 && !store.get().lyricsRun);
+    expect(noLyricsSongs(DEMO)).toEqual(["02 The Demo Band - Paper Boats.wav"]);
+    expect(toasts()).not.toMatch(/Added/);
+    expect(autoMakePending(DEMO)).toBe(true);
+    // The session ends and is split: nothing is looked up or sent twice; the totals are reported.
+    store.set({ recordingSessions: [{ ...demo }] });
+    await until(() => /Added 1 song to the Studio queue with lyrics found online; 1 skipped: no lyrics online/.test(toasts()));
+    expect(sent.length).toBe(1);
+    expect(asked).toEqual(["Morning Light", "Paper Boats"]);
+    expect(autoMakePending(DEMO)).toBe(false);
+  });
+
+  it("leaves a session made at the end alone while it records", async () => {
+    const { asked } = await open(() => true);
+    await until(() => qa(".rec-song").length === 3);
+    const demo = store.get().recordingSessions.find((x) => x.folder === DEMO)!;
+    store.set({ recordingSessions: [{ ...demo, state: "recording", songs: demo.songs.slice(0, 2) }] });
+    markAutoMake(DEMO, false);
+    store.set({ recordingSessions: [...store.get().recordingSessions] });
+    await wait(200);
+    expect(asked).toEqual([]);
+    store.set({ recordingSessions: [{ ...demo }] });
+    await until(() => asked.length === 2);
   });
 
   it("looks every complete song up when the session is split: found ones go to the Studio, the rest are skipped and marked", async () => {

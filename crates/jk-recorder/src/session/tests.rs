@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::split::{FrameSource, MemSource, Owner, plan, quiet_runs};
+use super::split::{CutCache, FrameSource, LiveCutter, MemSource, Owner, PlannedPart, plan, quiet_runs, settled_songs};
 use super::*;
 use crate::media::{PlaybackStatus, TrackInfo};
 use crate::wav::{WavSpec, WavWriter, read_wav_f32};
@@ -853,4 +853,382 @@ fn verify_no_artist_odd_title_and_missing_cover() {
     assert_eq!(out.songs[0].1.title, "Intro: \"Live\" <Part 1/2>?", "the sidecar keeps the player's own title");
     assert_eq!(out.songs[1].1.status, SongStatus::Partial, "8 s of a 300 s track");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------------------------------------------------------------------------
+// D-295: cutting songs while the session records
+// ---------------------------------------------------------------------------
+
+/// Mono test audio, cheap to make: noise for songs, digital silence for gaps.
+struct Mono {
+    data: Vec<f32>,
+    seed: u32,
+}
+
+impl Mono {
+    fn new() -> Mono {
+        Mono { data: Vec::new(), seed: 0x0bad_5eed }
+    }
+    fn at(&self) -> u64 {
+        self.data.len() as u64
+    }
+    fn song(&mut self, secs: f64) -> (u64, u64) {
+        let start = self.at();
+        for _ in 0..Synth::secs(secs) {
+            self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Never quiet for 100 ms: at least 0.05 in size.
+            let x = (self.seed >> 8) as f32 / (1u32 << 24) as f32;
+            self.data.push(if x < 0.5 { -0.05 - 0.4 * x } else { 0.05 + 0.4 * (x - 0.5) });
+        }
+        (start, self.at())
+    }
+    fn silence(&mut self, secs: f64) -> (u64, u64) {
+        let start = self.at();
+        self.data.extend(std::iter::repeat_n(0.0, Synth::secs(secs) as usize));
+        (start, self.at())
+    }
+}
+
+/// The first `frames` frames of a source: the master as far as it is on disk.
+struct Prefix<'a> {
+    src: &'a mut MemSource,
+    frames: u64,
+}
+
+impl FrameSource for Prefix<'_> {
+    fn channels(&self) -> usize {
+        self.src.channels()
+    }
+    fn frames(&self) -> u64 {
+        self.frames.min(self.src.frames())
+    }
+    fn read_bytes(&mut self, start: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        let n = self.frames();
+        let start = start.min(n);
+        self.src.read_bytes(start, len.min(n - start))
+    }
+}
+
+fn mono_session(markers: Vec<Marker>, stop: &str, max_songs: Option<u32>) -> SessionFile {
+    let mut s = session(markers, stop);
+    s.channels = 1;
+    s.options.max_songs = max_songs;
+    s
+}
+
+/// The final split's songs: (start, end, owner, number).
+fn final_songs(s: &SessionFile, src: &mut MemSource) -> Vec<(u64, u64, Owner, u32)> {
+    let mut n = 0;
+    plan(s, src, &SplitSettings::default())
+        .unwrap()
+        .into_iter()
+        .filter(|p| matches!(p.owner, Owner::Song(_)))
+        .map(|p| {
+            n += 1;
+            (p.start, p.end, p.owner, n)
+        })
+        .collect()
+}
+
+/// Replays the session second by second (markers appear when noticed, the file on
+/// disk one second behind) and checks that every song the live cutter may write is
+/// exactly a song of the final split, with the same number. Returns the songs that
+/// were ready before the session ended.
+fn replay(master: &[f32], s: &SessionFile) -> Vec<(u64, u64)> {
+    let mut src = MemSource { samples: master.to_vec(), channels: 1 };
+    let fin = final_songs(s, &mut src);
+    let total = src.frames();
+    let st = SplitSettings::default();
+    let mut cache = CutCache::default();
+    let mut ready: Vec<(u64, u64)> = Vec::new();
+    let mut t = 0u64;
+    while t <= total {
+        let mut live = s.clone();
+        live.state = SessionState::Recording;
+        live.stop_reason = None;
+        live.markers.retain(|m| m.frame <= t);
+        let mut disk = Prefix { src: &mut src, frames: t.saturating_sub(Synth::secs(1.0)) };
+        let settled: Vec<(PlannedPart, u32)> = settled_songs(&live, &mut disk, &st, &mut cache).unwrap();
+        for (p, number) in &settled {
+            assert!(
+                fin.iter().any(|f| f.0 == p.start && f.1 == p.end && f.2 == p.owner && f.3 == *number),
+                "at {:.1} s the live cutter would write song {number} as {}..{} ({:?}), but the final split makes {:?}",
+                t as f64 / f64::from(RATE),
+                p.start,
+                p.end,
+                p.owner,
+                fin
+            );
+            if !ready.contains(&(p.start, p.end)) {
+                ready.push((p.start, p.end));
+            }
+        }
+        t += Synth::secs(1.0);
+    }
+    ready
+}
+
+/// Gaps of every kind, a gapless join, a cut with no gap at all, an advertisement, a
+/// quick skip, two track changes 1 s apart, a song ending in 70 s of silence (the
+/// cut grows into it), the player's timeline 2 s before the noticed moment, a pause
+/// inside a song, and playback ending at the end.
+fn long_session() -> (Vec<f32>, SessionFile) {
+    let f = |x: f64| Synth::secs(x);
+    let mut y = Mono::new();
+    let a = y.song(30.0);
+    let _ = y.silence(2.0);
+    let b = y.song(25.0);
+    let _ = y.silence(0.05); // too short to count as a gap
+    let c = y.song(40.0);
+    let d = y.song(20.0); // gapless after C
+    let _ = y.silence(1.0);
+    let ad = y.song(15.0);
+    let _ = y.silence(1.0);
+    let e = y.song(20.0);
+    let _tail = y.silence(70.0); // E ends in a long silence
+    let ff = y.song(30.0);
+    let g = y.song(3.0); // skipped after 3 s
+    let h = y.song(45.0);
+    let _paused = y.silence(10.0);
+    let h2 = y.song(55.0); // the rest of H after the pause
+    let _ = y.silence(1.5);
+    let x = y.song(1.0); // X, skipped at once for Y (two changes 1 s apart)
+    let yy = y.song(30.0);
+    let _ = y.silence(1.0);
+    let i = y.song(30.0);
+    let _end = y.silence(40.0);
+    let markers = vec![
+        Marker { initial: true, initial_status: Some("playing".into()), position_s: Some(0.0), ..track(0, "A", "Band", Some(30.0)) },
+        status(MarkerKind::Playing, 0),
+        track(b.0 + f(0.4), "B", "Band", Some(25.0)),
+        track(c.0 + f(0.2), "C", "Band", Some(40.0)),
+        Marker { estimate_frame: Some(d.0), ..track(d.0 + f(2.0), "D", "Band", Some(20.0)) },
+        track(ad.0 - f(0.3), "Advertisement", "", Some(15.0)),
+        track(e.0 + f(0.5), "E", "Band", Some(90.0)),
+        track(ff.0 - f(30.0), "F", "Band", Some(30.0)), // noticed in the middle of E's silence
+        track(g.0 + f(0.3), "G", "Band", Some(200.0)),
+        track(h.0 + f(0.3), "H", "Band", Some(100.0)),
+        status(MarkerKind::Paused, h.1 + f(0.2)),
+        status(MarkerKind::Playing, h2.0 - f(0.1)),
+        track(x.0 + f(0.2), "X", "Band", Some(180.0)),
+        track(yy.0 - f(0.6), "Y", "Band", Some(30.0)),
+        track(i.0 + f(0.3), "I", "Band", Some(30.0)),
+        status(MarkerKind::Paused, i.1 + f(0.5)),
+    ];
+    let _ = a;
+    (y.data, mono_session(markers, "idle", None))
+}
+
+#[test]
+fn settled_parts_match_the_final_split() {
+    let (master, s) = long_session();
+    let ready = replay(&master, &s);
+    let mut src = MemSource { samples: master.clone(), channels: 1 };
+    let fin = final_songs(&s, &mut src);
+    // Every song but the last two was ready before the session ended. X and Y are
+    // one change (1 s apart), so H ends at Y's start, and I's start is on disk after
+    // it. Y ends at I's start, but the boundary after that is the end of playback 30 s
+    // later, which can still move (the player may play on); I ends there. Both are
+    // left to the final split.
+    let names: Vec<String> = fin
+        .iter()
+        .filter(|f| ready.contains(&(f.0, f.1)))
+        .map(|f| match f.2 {
+            Owner::Song(Some(i)) => s.markers[i].title.clone(),
+            _ => "?".into(),
+        })
+        .collect();
+    assert_eq!(names, ["A", "B", "C", "D", "E", "F", "H"], "final songs: {fin:?}");
+}
+
+#[test]
+fn settled_parts_respect_the_song_limit() {
+    let f = |x: f64| Synth::secs(x);
+    let mut y = Mono::new();
+    let _a = y.song(30.0);
+    let _ = y.silence(1.0);
+    let b = y.song(30.0);
+    let _ = y.silence(1.0);
+    let c = y.song(30.0);
+    let _ = y.silence(1.0);
+    let d = y.song(1.0); // the song after the limit starts; the session stops
+    let markers = vec![
+        Marker { initial: true, initial_status: Some("playing".into()), position_s: Some(0.0), ..track(0, "A", "Band", Some(30.0)) },
+        status(MarkerKind::Playing, 0),
+        track(b.0 + f(0.3), "B", "Band", Some(30.0)),
+        track(c.0 + f(0.3), "C", "Band", Some(30.0)),
+        track(d.0 + f(0.3), "D", "Band", Some(200.0)),
+    ];
+    let s = mono_session(markers, "max_songs", Some(3));
+    let ready = replay(&y.data, &s);
+    // A only: C ends where the song limit stops the session, and B ends at C's start
+    // with D's start, the boundary after it, too close to the end of the recording to
+    // be on disk with the margin. Both are left to the final split.
+    assert_eq!(ready.len(), 1, "{ready:?}");
+}
+
+#[test]
+fn a_track_without_its_length_waits_for_the_end() {
+    let f = |x: f64| Synth::secs(x);
+    let mut y = Mono::new();
+    let _a = y.song(30.0);
+    let _ = y.silence(1.0);
+    let b = y.song(30.0);
+    let _ = y.silence(1.0);
+    let c = y.song(30.0);
+    let _ = y.silence(1.0);
+    let d = y.song(30.0);
+    let markers = vec![
+        Marker { initial: true, initial_status: Some("playing".into()), position_s: Some(0.0), ..track(0, "A", "Band", Some(30.0)) },
+        status(MarkerKind::Playing, 0),
+        track(b.0 + f(0.3), "B", "", None), // could still turn out to be an advertisement
+        track(c.0 + f(0.3), "C", "Band", Some(30.0)),
+        track(d.0 + f(0.3), "D", "Band", Some(30.0)),
+    ];
+    let s = mono_session(markers, "user", None);
+    let ready = replay(&y.data, &s);
+    assert_eq!(ready.len(), 1, "only A: B's numbering is not certain, so nothing after it is cut early: {ready:?}");
+}
+
+/// The cutter on real files: songs written while the master grows are found by the
+/// final split, matching, and kept as they are; the split's result is the same as
+/// without the cutter.
+#[test]
+fn live_cutter_files_are_kept_by_the_final_split() {
+    let (master, s) = long_session();
+    let dir = scratch("livecut");
+    let st = SplitSettings::default();
+    let mut cutter = LiveCutter::new();
+    let mut early = Vec::new();
+    for t in [150.0, 260.0, 330.0, 420.0, 470.0] {
+        let t = Synth::secs(t).min(master.len() as u64);
+        let _ = std::fs::remove_file(dir.join(MASTER_FILE));
+        let mut w = WavWriter::create(&dir.join(MASTER_FILE), WavSpec::new(RATE, 1)).unwrap();
+        w.write_interleaved(&master[..t as usize]).unwrap();
+        w.finalize().unwrap();
+        let mut live = s.clone();
+        live.state = SessionState::Recording;
+        live.stop_reason = None;
+        live.markers.retain(|m| m.frame <= t + Synth::secs(1.0));
+        early.extend(cutter.step(&dir, &live, &st).unwrap());
+    }
+    assert_eq!(early.len(), 7, "{early:?}");
+    assert_eq!(cutter.parts.len(), 7);
+    assert!(early.iter().all(|(_, side)| side.status == SongStatus::Complete || side.title == "E"));
+    let stamps: Vec<_> = early.iter().map(|(p, _)| std::fs::metadata(p).unwrap().modified().unwrap()).collect();
+
+    // The session ends: the whole master, then the final split.
+    std::fs::remove_file(dir.join(MASTER_FILE)).unwrap();
+    let mut w = WavWriter::create(&dir.join(MASTER_FILE), WavSpec::new(RATE, 1)).unwrap();
+    w.write_interleaved(&master).unwrap();
+    w.finalize().unwrap();
+    let mut fin = s.clone();
+    fin.parts = cutter.parts.clone();
+    fin.save(&dir).unwrap();
+    let out = split(&dir, &st).unwrap();
+    assert_eq!(out.session.state, SessionState::Split, "{:?}", out.session.message);
+    assert_eq!(bits(&concat_parts(&dir, &out.session)), bits(&master));
+    for ((path, side), stamp) in early.iter().zip(&stamps) {
+        let kept = out.songs.iter().find(|(p, _)| p == path).unwrap_or_else(|| panic!("{} is not a song of the final split", path.display()));
+        assert_eq!(&kept.1, side, "the sidecar is the same");
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), *stamp, "{} was not written again", path.display());
+    }
+    assert_eq!(out.songs.len(), 9);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Random sessions: songs of random lengths, gaps from none to 70 s, track changes
+/// noticed up to 3 s late or early (and sometimes placed by the player's timeline),
+/// advertisements, quick skips, changes 1 s apart, pauses inside songs, playback
+/// ending or not, with and without a song limit. At every moment, whatever the live
+/// cutter may write must be a song of the final split.
+/// `JK_SEED=<n> JK_CASES=<n> cargo test --release --lib random_sessions` tries other
+/// sessions (240 more were run when this was written).
+#[test]
+fn settled_parts_match_the_final_split_in_random_sessions() {
+    let mut seed: u32 = std::env::var("JK_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x5eed_1234);
+    let mut rnd = move |n: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) % n.max(1)
+    };
+    let f = |x: f64| Synth::secs(x);
+    let mut ready_total = 0;
+    for case in 0..std::env::var("JK_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(10) {
+        let mut y = Mono::new();
+        let mut markers = Vec::new();
+        let songs = 4 + rnd(5);
+        let mut song_no = 0u32;
+        for k in 0..songs {
+            let gap = [0.0, 0.05, 0.3, 1.0, 2.5, 6.0, 20.0, 70.0][rnd(8) as usize];
+            if k > 0 && gap > 0.0 {
+                let _ = y.silence(gap);
+            }
+            let len = [1.0, 3.0, 12.0, 30.0, 45.0, 90.0][rnd(6) as usize];
+            let ad = rnd(7) == 0;
+            let start = y.at();
+            // Noticed up to 3 s late or 3 s early; sometimes the player's timeline says
+            // where it really started.
+            let late = f(f64::from(rnd(61)) / 10.0);
+            let frame = (start + late).saturating_sub(f(3.0));
+            let estimate = (rnd(3) == 0).then_some(start).filter(|s| s.abs_diff(frame) <= f(3.0));
+            if k == 0 {
+                markers.push(Marker { initial: true, initial_status: Some("playing".into()), position_s: Some(0.0), ..track(0, "S0", "Band", Some(len)) });
+                markers.push(status(MarkerKind::Playing, 0));
+            } else {
+                let (title, artist) = if ad { ("Advertisement".to_string(), String::new()) } else { (format!("S{k}"), "Band".to_string()) };
+                let known = rnd(9) != 0; // a few tracks never report their length
+                markers.push(Marker { estimate_frame: estimate, ..track(frame, &title, &artist, if known { Some(len) } else { None }) });
+            }
+            if !ad {
+                song_no += 1;
+            }
+            if len >= 30.0 && rnd(4) == 0 {
+                // A pause inside the song.
+                let _ = y.song(len / 2.0);
+                let p = y.at();
+                let _ = y.silence(f64::from(5 + rnd(30)));
+                markers.push(status(MarkerKind::Paused, p + f(0.2)));
+                markers.push(status(MarkerKind::Playing, y.at().saturating_sub(f(0.1))));
+                let _ = y.song(len / 2.0);
+            } else {
+                let _ = y.song(len);
+            }
+        }
+        let limit = (rnd(3) == 0).then(|| (song_no / 2).max(1));
+        let stop = if let Some(n) = limit {
+            // The song after the limit starts and the session stops at once.
+            let _ = y.silence(1.0);
+            let start = y.at();
+            let _ = y.song(1.0);
+            markers.push(track(start + f(0.3), "After", "Band", Some(200.0)));
+            // Markers past the limit are cut like the app does: the session stops when
+            // the song after the limit starts.
+            let mut seen = 0;
+            let cut = markers.iter().position(|m| {
+                if m.kind() == MarkerKind::Track && !looks_like_ad(&m.title, &m.artist, &m.album, m.duration_s) {
+                    seen += 1;
+                }
+                seen > n
+            });
+            if let Some(c) = cut {
+                let end = (markers[c].frame + f(0.5)).min(y.at());
+                markers.truncate(c + 1);
+                y.data.truncate(end as usize);
+            }
+            "max_songs"
+        } else if rnd(2) == 0 {
+            let end = y.at();
+            let _ = y.silence(30.0);
+            markers.push(status(MarkerKind::Paused, end + f(0.3)));
+            "idle"
+        } else {
+            "user"
+        };
+        markers.sort_by_key(|m| m.frame);
+        let s = mono_session(markers, stop, limit);
+        let ready = replay(&y.data, &s);
+        ready_total += ready.len();
+        let _ = case;
+    }
+    assert!(ready_total >= 10, "the live cutter found songs to cut early in random sessions too ({ready_total})");
 }

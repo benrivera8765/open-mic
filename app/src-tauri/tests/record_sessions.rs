@@ -78,6 +78,7 @@ fn opts(idle: f64, max_songs: Option<u32>) -> SessionStartOptions {
         max_songs,
         start_player: Some(true),
         pause_player_at_end: Some(true),
+        split_while_recording: None,
     }
 }
 
@@ -258,6 +259,54 @@ fn session_follows_tracks_and_splits_into_songs() {
     // A splitting that is finished cannot be split again (the master is gone).
     assert_eq!(r.rec.session_split(&s.folder).unwrap_err().code, "nothing_to_split");
     assert_eq!(r.rec.session_split("..").unwrap_err().code, "bad_request");
+}
+
+/// D-295: with `split_while_recording`, a song is written (and announced) while the
+/// session still records, once the change after its end is on disk; the final split
+/// keeps that file as it is.
+#[test]
+fn songs_are_written_while_the_session_records() {
+    let r = rig("live-cut");
+    let o = SessionStartOptions {
+        split_while_recording: Some(true),
+        ..opts(120.0, None)
+    };
+    match r.rec.session_start(&o) {
+        Ok(_) => {}
+        Err(e) if no_backend(&e) => return,
+        Err(e) => panic!("{e:?}"),
+    }
+    sleep_s(2.0);
+    r.media.set_track(PLAYER, "Song Two", "Band", Some(2.0));
+    sleep_s(2.0);
+    r.media.set_track(PLAYER, "Song Three", "Band", Some(200.0));
+    // Song One is final once Song Three's start is on disk with the margin (10 s);
+    // the cutter looks every 5 s.
+    let mut during = None;
+    for _ in 0..120 {
+        sleep_s(0.25);
+        let s = only_session(&r);
+        if !s.songs.is_empty() {
+            during = Some(s);
+            break;
+        }
+    }
+    let during = during.expect("Song One was written while the session recorded");
+    assert_eq!(during.state, "recording");
+    let names: Vec<&str> = during.songs.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, ["01 Band - Song One.wav"]);
+    assert!(r.sink.of("recorder://session").iter().any(|v| v["state"] == "recording" && v["songs"].as_array().is_some_and(|a| !a.is_empty())));
+    let path = during.songs[0].path.clone();
+    let (bytes, stamp) = (std::fs::read(&path).unwrap(), std::fs::metadata(&path).unwrap().modified().unwrap());
+
+    r.rec.session_stop(false).unwrap();
+    assert!(r.rec.wait_for_splits(Duration::from_secs(60)));
+    let s = only_session(&r);
+    assert_eq!(s.state, "split", "{:?}", s.message);
+    let names: Vec<&str> = s.songs.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, ["01 Band - Song One.wav", "02 Band - Song Two.wav", "03 Band - Song Three.wav"]);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "the final split kept the file");
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp, "and did not write it again");
 }
 
 #[test]

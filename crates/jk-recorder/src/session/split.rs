@@ -25,7 +25,19 @@
 //! 5. Only when every part matched and the parts cover the master exactly is the
 //!    master deleted (and the cover folder); otherwise it is kept and the session
 //!    says why.
+//!
+//! **While recording** (D-295, [`LiveCutter`]): a song is cut out of the master as
+//! soon as nothing recorded later can move its cuts, so the Studio can make it while
+//! the session goes on. A cut depends only on the audio near its event and on the
+//! neighbouring events (see [`cut_near`]), so a song is final once the event after
+//! its end is known (the next track change has been recorded), or once the recording
+//! has gone on past everything the cut at its end could ever look at
+//! ([`EXTEND_LIMIT_FRAMES`] plus the search window, plus a margin). The final split
+//! makes the same plan, finds those files already there and matching, and keeps
+//! them; `settled_parts_match_the_final_split` checks this at every moment of
+//! generated sessions.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -255,8 +267,11 @@ enum Edge {
     End,
 }
 
+/// How far [`extend_run`] grows a quiet run each way (frames: 60 s at 48 kHz).
+pub const EXTEND_LIMIT_FRAMES: u64 = 60 * 48_000;
+
 /// Grow a run that touches the edge of what was read, so its middle is its real
-/// middle (at most 60 s each way, never past `lo` / `hi`).
+/// middle (at most [`EXTEND_LIMIT_FRAMES`] each way, never past `lo` / `hi`).
 fn extend_run(
     src: &mut dyn FrameSource,
     mut run: (u64, u64),
@@ -267,7 +282,7 @@ fn extend_run(
 ) -> io::Result<(u64, u64)> {
     let ch = src.channels();
     let step = 4800u64;
-    let limit = 60 * 48_000u64;
+    let limit = EXTEND_LIMIT_FRAMES;
     if run.0 == read.0 {
         let floor = run.0.saturating_sub(limit).max(lo);
         'back: while run.0 > floor {
@@ -403,10 +418,30 @@ struct Boundary {
     event: u64,
     edge: Edge,
     owner_after: Owner,
+    /// Songs (track markers that are not advertisements) seen up to the last marker
+    /// merged into this boundary.
+    songs_seen: u32,
 }
+
+/// Cuts already found, by everything a cut depends on (D-295): the live cutter plans
+/// the whole session every few seconds and reads only the windows of new cuts.
+#[derive(Clone, Debug, Default)]
+pub struct CutCache(HashMap<[u64; 7], Cut>);
 
 /// Where the parts go. Pure apart from reading `src`.
 pub fn plan(session: &SessionFile, src: &mut dyn FrameSource, st: &SplitSettings) -> io::Result<Vec<PlannedPart>> {
+    Ok(plan_detail(session, src, st, None)?.parts.into_iter().map(|(p, _)| p).collect())
+}
+
+/// A plan with what the live cutter needs to know about it.
+struct PlanDetail {
+    /// The parts, each with the boundary its end cut came from (`None`: the end of
+    /// the recording).
+    parts: Vec<(PlannedPart, Option<usize>)>,
+    bounds: Vec<Boundary>,
+}
+
+fn plan_detail(session: &SessionFile, src: &mut dyn FrameSource, st: &SplitSettings, mut cache: Option<&mut CutCache>) -> io::Result<PlanDetail> {
     let total = src.frames();
     let rate = session.sample_rate.max(1);
     let sec = |s: f64| (s * f64::from(rate)).round() as u64;
@@ -448,6 +483,7 @@ pub fn plan(session: &SessionFile, src: &mut dyn FrameSource, st: &SplitSettings
                 event: clampf(x.frame),
                 edge: Edge::Track,
                 owner_after: Owner::Excluded("after the last song".into(), Some(i)),
+                songs_seen,
             });
             break;
         }
@@ -460,6 +496,7 @@ pub fn plan(session: &SessionFile, src: &mut dyn FrameSource, st: &SplitSettings
             && center < prev.center + sec(st.merge_s)
         {
             prev.owner_after = Owner::Song(Some(i)); // one change in two steps
+            prev.songs_seen = songs_seen;
             continue;
         }
         bounds.push(Boundary {
@@ -467,6 +504,7 @@ pub fn plan(session: &SessionFile, src: &mut dyn FrameSource, st: &SplitSettings
             event: clampf(x.frame),
             edge: Edge::Track,
             owner_after: Owner::Song(Some(i)),
+            songs_seen,
         });
     }
     if !bounds.iter().any(|b| matches!(b.owner_after, Owner::Excluded(..)))
@@ -478,6 +516,7 @@ pub fn plan(session: &SessionFile, src: &mut dyn FrameSource, st: &SplitSettings
             event: e,
             edge: Edge::End,
             owner_after: Owner::Excluded("after playback stopped".into(), None),
+            songs_seen,
         });
     }
     if m.iter().all(|x| x.kind() != MarkerKind::Track) {
@@ -485,9 +524,9 @@ pub fn plan(session: &SessionFile, src: &mut dyn FrameSource, st: &SplitSettings
     }
 
     // Cuts, in order, each strictly between its neighbours.
-    let mut cuts: Vec<(Cut, Owner)> = Vec::new();
+    let mut cuts: Vec<(Cut, Owner, usize)> = Vec::new();
     for (k, b) in bounds.iter().enumerate() {
-        let lo = cuts.last().map_or(0, |(c, _)| c.frame);
+        let lo = cuts.last().map_or(0, |(c, _, _)| c.frame);
         let hi = bounds.get(k + 1).map_or(total, |n| n.center.min(total));
         if hi <= lo + 1 {
             // No room (events at the very end): the previous part continues.
@@ -501,37 +540,53 @@ pub fn plan(session: &SessionFile, src: &mut dyn FrameSource, st: &SplitSettings
         // The part of the timeline this boundary owns: half-way to its neighbours.
         let win_lo = k.checked_sub(1).map_or(0, |p| bounds[p].center.midpoint(b.center));
         let win_hi = bounds.get(k + 1).map_or(u64::MAX, |n| b.center.midpoint(n.center));
-        let c = cut_near(src, rate, b.center, b.event, b.edge, (lo, hi), (win_lo, win_hi), st)?;
-        cuts.push((c, b.owner_after.clone()));
+        let key = [b.center, b.event, u64::from(b.edge == Edge::End), lo, hi, win_lo, win_hi];
+        let c = match cache.as_deref_mut().and_then(|c| c.0.get(&key)) {
+            Some(c) => c.clone(),
+            None => {
+                let c = cut_near(src, rate, b.center, b.event, b.edge, (lo, hi), (win_lo, win_hi), st)?;
+                if let Some(cache) = cache.as_deref_mut() {
+                    cache.0.insert(key, c.clone());
+                }
+                c
+            }
+        };
+        cuts.push((c, b.owner_after.clone(), k));
     }
 
     let mut parts = Vec::with_capacity(cuts.len() + 1);
     let mut start = 0u64;
     let mut start_cut: Option<Cut> = None;
     let mut owner = first_owner;
-    for (c, next_owner) in cuts {
-        parts.push(PlannedPart {
-            start,
-            end: c.frame,
-            owner,
-            start_cut,
-            end_cut: Some(c.clone()),
-        });
+    for (c, next_owner, k) in cuts {
+        parts.push((
+            PlannedPart {
+                start,
+                end: c.frame,
+                owner,
+                start_cut,
+                end_cut: Some(c.clone()),
+            },
+            Some(k),
+        ));
         start = c.frame;
         start_cut = Some(c);
         owner = next_owner;
     }
-    parts.push(PlannedPart {
-        start,
-        end: total,
-        owner,
-        start_cut,
-        end_cut: None,
-    });
-    parts.retain(|p| p.end > p.start);
+    parts.push((
+        PlannedPart {
+            start,
+            end: total,
+            owner,
+            start_cut,
+            end_cut: None,
+        },
+        None,
+    ));
+    parts.retain(|(p, _)| p.end > p.start);
 
     // Advertisements and quick skips are not songs.
-    for p in &mut parts {
+    for (p, _) in &mut parts {
         if let Owner::Song(Some(i)) = p.owner {
             let x = &m[i];
             if looks_like_ad(&x.title, &x.artist, &x.album, x.duration_s) {
@@ -541,7 +596,59 @@ pub fn plan(session: &SessionFile, src: &mut dyn FrameSource, st: &SplitSettings
             }
         }
     }
-    Ok(parts)
+    Ok(PlanDetail { parts, bounds })
+}
+
+/// D-295: the songs of a session that is still recording whose files can be written
+/// now, each with its song number: exactly the parts the final split will make (see
+/// the module documentation). `session` holds the markers so far; `src` the master as
+/// far as it is on disk. A song is final when
+///
+/// * its end is a track change (not "playback ended", not the song limit), its
+///   player metadata is complete (the length is known, so it cannot turn into an
+///   advertisement later), and with a song limit it is within the limit; and
+/// * the next boundary is a track change already on disk (it is final: later markers
+///   only ever merge into the last boundary, and playback that ends later only drops
+///   track changes after it), or the recording has gone on so far past the end that
+///   no later boundary can come within reach of its cut.
+///
+/// Every earlier cut depends only on boundaries up to that one, so the songs before
+/// it are final too.
+pub fn settled_songs(session: &SessionFile, src: &mut dyn FrameSource, st: &SplitSettings, cache: &mut CutCache) -> io::Result<Vec<(PlannedPart, u32)>> {
+    let mut live = session.clone();
+    live.stop_reason = None; // still recording: no song limit has ended it
+    let d = plan_detail(&live, src, st, Some(cache))?;
+    let total = src.frames();
+    let rate = session.sample_rate.max(1);
+    let sec = |s: f64| (s * f64::from(rate)).round() as u64;
+    // The farthest a cut looks past its event: the read window, then a quiet run
+    // grown to its full length.
+    let reach = 2 * sec(st.search_s) + EXTEND_LIMIT_FRAMES;
+    // Markers can land a little before the moment they were noticed (the player's own
+    // timeline, up to 3 s) and the file on disk lags the capture by about a second.
+    let margin = sec(10.0);
+    let mut out = Vec::new();
+    let mut number = 0u32;
+    for (p, end_bound) in &d.parts {
+        let Owner::Song(marker) = p.owner else { continue };
+        number += 1;
+        let Some(k) = *end_bound else { break };
+        let b = &d.bounds[k];
+        let complete = marker.is_some_and(|i| session.markers[i].duration_s.is_some());
+        let in_limit = session.options.max_songs.is_none_or(|n| b.songs_seen <= n);
+        if b.edge != Edge::Track || !complete || !in_limit {
+            break;
+        }
+        let far = b.center + reach;
+        let next = d.bounds.get(k + 1);
+        let settled = next.is_some_and(|n| n.edge == Edge::Track && total >= n.center + margin)
+            || (total >= far + margin && next.is_none_or(|n| n.center >= far));
+        if !settled {
+            break;
+        }
+        out.push((p.clone(), number));
+    }
+    Ok(out)
 }
 
 /// Seconds the player was paused or stopped inside `[start, end)` and then played on
@@ -687,6 +794,131 @@ fn write_part(
     result
 }
 
+/// A song's sidecar (and its cover, copied next to it), written next to `dest`.
+fn song_sidecar(dir: &Path, s: &SessionFile, p: &PlannedPart, number: u32, info: WavInfo, total: u64, dest: &Path) -> io::Result<SongSidecar> {
+    let marker = match p.owner {
+        Owner::Song(Some(i)) => Some(&s.markers[i]),
+        _ => None,
+    };
+    let frames = p.end - p.start;
+    let stem = dest.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut cover = None;
+    if let Some(c) = marker.and_then(|x| x.cover.as_deref()) {
+        let from = dir.join(c);
+        if let Some(ext) = from.extension().map(|e| e.to_string_lossy().into_owned())
+            && from.is_file()
+        {
+            let name = format!("{stem}.{ext}");
+            let to = dir.join(&name);
+            if !to.is_file() || std::fs::read(&to).ok() != std::fs::read(&from).ok() {
+                copy_atomic(&from, &to)?;
+            }
+            cover = Some(name);
+        }
+    }
+    let paused_s = paused_inside(&s.markers, p.start, p.end, info.sample_rate);
+    let (status, partial_reason) = song_status(s, p, marker, paused_s, total);
+    let side = SongSidecar {
+        format: SONG_FORMAT.into(),
+        version: 1,
+        title: marker.map(|x| x.title.clone()).unwrap_or_default(),
+        artist: marker.map(|x| x.artist.clone()).unwrap_or_default(),
+        album: marker.map(|x| x.album.clone()).unwrap_or_default(),
+        cover,
+        recorded_duration_s: round(frames as f64 / f64::from(info.sample_rate), 6),
+        track_duration_s: marker.and_then(|x| x.duration_s),
+        status,
+        partial_reason,
+        start: boundary_info(p.start_cut.as_ref(), info.sample_rate),
+        end: boundary_info(p.end_cut.as_ref(), info.sample_rate),
+        paused_s: round(paused_s, 3),
+        source_player: s.player.clone(),
+        session: dir.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(),
+        number,
+        master_start_frame: p.start,
+        master_end_frame: p.end,
+        sample_rate: info.sample_rate,
+        channels: info.channels,
+    };
+    let text = serde_json::to_string_pretty(&side).map_err(io::Error::other)?;
+    write_atomic(&dest.with_extension("json"), text.as_bytes())?;
+    Ok(side)
+}
+
+/// The file name of song `number` of marker `marker` (the same in the live cutter and
+/// the final split).
+fn song_path(dir: &Path, s: &SessionFile, p: &PlannedPart, number: u32) -> PathBuf {
+    let marker = match p.owner {
+        Owner::Song(Some(i)) => Some(&s.markers[i]),
+        _ => None,
+    };
+    let (artist, title) = marker.map_or(("", ""), |x| (x.artist.as_str(), x.title.as_str()));
+    dir.join(format!("{}.wav", song_stem(number as usize, artist, title)))
+}
+
+/// D-295: cuts a recording session's songs out of its master while it records (see
+/// the module documentation). Call [`LiveCutter::step`] every few seconds with the
+/// session as recorded so far.
+#[derive(Debug, Default)]
+pub struct LiveCutter {
+    cache: CutCache,
+    /// Where the samples start in the master, from the first look (a header read
+    /// while the writer rewrites it for RF64 is not trusted).
+    data_offset: Option<u64>,
+    /// The songs written so far, in order.
+    pub parts: Vec<PartRecord>,
+}
+
+impl LiveCutter {
+    /// A cutter that has written nothing yet.
+    pub fn new() -> LiveCutter {
+        LiveCutter::default()
+    }
+
+    /// Write every song that is final now and not written yet (sample-exact copy,
+    /// read back and compared, sidecar, cover). Returns the songs written by this
+    /// call.
+    pub fn step(&mut self, dir: &Path, session: &SessionFile, st: &SplitSettings) -> io::Result<Vec<(PathBuf, SongSidecar)>> {
+        if session.sample_rate == 0 || session.channels == 0 {
+            return Ok(Vec::new());
+        }
+        let mut src = WavSource::open(&dir.join(&session.master))?;
+        let info = src.info();
+        if info.sample_rate != session.sample_rate || info.channels != session.channels || self.data_offset.is_some_and(|o| o != info.data_offset) {
+            return Ok(Vec::new()); // a header caught mid-rewrite: look again next time
+        }
+        self.data_offset = Some(info.data_offset);
+        let total = src.frames();
+        let spec = WavSpec::new(info.sample_rate, info.channels);
+        let mut written = Vec::new();
+        for (p, number) in settled_songs(session, &mut src, st, &mut self.cache)? {
+            if self.parts.iter().any(|q| q.start_frame < p.end && p.start < q.end_frame) {
+                continue; // written already (an overlap that is not the same part would be a bug; the final split puts it right)
+            }
+            let dest = song_path(dir, session, &p, number);
+            let frames = p.end - p.start;
+            let want = hash_range(&mut src, p.start, p.end)?;
+            if !file_matches(&dest, frames, want) {
+                write_part(&mut src, spec, p.start, p.end, &dest, &mut |_| {})?;
+            }
+            if !file_matches(&dest, frames, want) {
+                return Err(io::Error::other(format!("{} did not read back as recorded", dest.display())));
+            }
+            let side = song_sidecar(dir, session, &p, number, info, total, &dest)?;
+            self.parts.push(PartRecord {
+                kind: PartKind::Song,
+                file: rel(dir, &dest),
+                start_frame: p.start,
+                end_frame: p.end,
+                reason: None,
+                verified: true,
+            });
+            written.push((dest, side));
+        }
+        Ok(written)
+    }
+}
+
 fn rel(dir: &Path, p: &Path) -> String {
     p.strip_prefix(dir)
         .unwrap_or(p)
@@ -742,16 +974,10 @@ pub fn split_with_progress(dir: &Path, st: &SplitSettings, progress: &mut dyn Fn
     let mut number = 0u32;
     let mut songs = Vec::new();
     for (pi, p) in planned.iter().enumerate() {
-        let marker = match p.owner {
-            Owner::Song(Some(i)) => Some(&s.markers[i]),
-            _ => None,
-        };
         let (dest, kind, reason) = match &p.owner {
             Owner::Song(_) => {
                 number += 1;
-                let (artist, title) = marker.map_or(("", ""), |x| (x.artist.as_str(), x.title.as_str()));
-                let stem = song_stem(number as usize, artist, title);
-                (dir.join(format!("{stem}.wav")), PartKind::Song, None)
+                (song_path(dir, &s, p, number), PartKind::Song, None)
             }
             Owner::Excluded(why, from) => {
                 // The track it came from (an advertisement, a quick skip) is named too,
@@ -784,47 +1010,7 @@ pub fn split_with_progress(dir: &Path, st: &SplitSettings, progress: &mut dyn Fn
         progress((done_frames as f64 / total as f64).min(1.0));
         let verified = file_matches(&dest, frames, want);
         if kind == PartKind::Song {
-            let stem = dest.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-            let mut cover = None;
-            if let Some(c) = marker.and_then(|x| x.cover.as_deref()) {
-                let from = dir.join(c);
-                if let Some(ext) = from.extension().map(|e| e.to_string_lossy().into_owned())
-                    && from.is_file()
-                {
-                    let name = format!("{stem}.{ext}");
-                    let to = dir.join(&name);
-                    if !to.is_file() || std::fs::read(&to).ok() != std::fs::read(&from).ok() {
-                        copy_atomic(&from, &to)?;
-                    }
-                    cover = Some(name);
-                }
-            }
-            let paused_s = paused_inside(&s.markers, p.start, p.end, info.sample_rate);
-            let (status, partial_reason) = song_status(&s, p, marker, paused_s, total);
-            let side = SongSidecar {
-                format: SONG_FORMAT.into(),
-                version: 1,
-                title: marker.map(|x| x.title.clone()).unwrap_or_default(),
-                artist: marker.map(|x| x.artist.clone()).unwrap_or_default(),
-                album: marker.map(|x| x.album.clone()).unwrap_or_default(),
-                cover,
-                recorded_duration_s: round(frames as f64 / f64::from(info.sample_rate), 6),
-                track_duration_s: marker.and_then(|x| x.duration_s),
-                status,
-                partial_reason,
-                start: boundary_info(p.start_cut.as_ref(), info.sample_rate),
-                end: boundary_info(p.end_cut.as_ref(), info.sample_rate),
-                paused_s: round(paused_s, 3),
-                source_player: s.player.clone(),
-                session: dir.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(),
-                number,
-                master_start_frame: p.start,
-                master_end_frame: p.end,
-                sample_rate: info.sample_rate,
-                channels: info.channels,
-            };
-            let text = serde_json::to_string_pretty(&side).map_err(io::Error::other)?;
-            write_atomic(&dest.with_extension("json"), text.as_bytes())?;
+            let side = song_sidecar(dir, &s, p, number, info, total, &dest)?;
             songs.push((dest.clone(), side));
         }
         s.parts.push(PartRecord {

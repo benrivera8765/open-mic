@@ -625,7 +625,11 @@ impl Studio {
             use std::os::windows::process::CommandExt;
             // CREATE_NO_WINDOW: the app is a GUI program; without this flag Windows
             // would open a console window for the Python process.
-            cmd.creation_flags(0x0800_0000);
+            // BELOW_NORMAL_PRIORITY_CLASS (D-295): the Studio is background work. It
+            // still gets the whole processor when nothing else wants it, but never
+            // takes it from the music player, a recording or the singer's playback
+            // (songs are made while a session records). Its helpers inherit it.
+            cmd.creation_flags(0x0800_0000 | 0x0000_4000);
         }
         let mut child = cmd.spawn().map_err(|e| {
             crate::applog::error(&format!("studio: cannot start {}: {e}", cfg.program.display()));

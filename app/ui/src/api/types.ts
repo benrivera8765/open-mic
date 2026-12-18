@@ -634,6 +634,9 @@ export interface SessionStartOptions {
   max_songs?: number | null;
   start_player?: boolean;
   pause_player_at_end?: boolean;
+  /** D-295: write each song while the session still records, as soon as its cuts are
+   *  final (about a minute after it ends), so it can go to the Studio meanwhile. */
+  split_while_recording?: boolean;
 }
 
 export type CutConfidence = "certain" | "uncertain" | "edge";

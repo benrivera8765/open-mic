@@ -471,7 +471,11 @@ Windows' media controls (a music app, a browser playing audio).
   session stops by itself after the player has been paused or stopped for
   `auto_stop_idle_s` (default 30; 0 = never), or when the song after `max_songs` starts
   (then the player is paused unless `pause_player_at_end` is false), or the player is
-  closed. Rejects with `busy` while any recording runs.
+  closed. Rejects with `busy` while any recording runs. With `split_while_recording`
+  (D-295) each song is written while the session still records, as soon as its cuts are
+  final (once the next track change after its end is on disk, or about 75 s after it
+  ended), added to the session's `songs` and announced with `recorder://session`
+  (state still "recording"); the split at the end keeps those files as they are.
 - `recorder_session_stop(pause_player?: boolean) -> RecordingSession` - stops following the
   player, stops the capture, pauses the player (default true), and splits the master in
   the background (`recorder://session` events with `progress`).
@@ -494,7 +498,7 @@ interface MediaPlayer { id: string; source_app_id: string; app_name: string; is_
   status: "closed" | "opened" | "changing" | "stopped" | "playing" | "paused" | "unknown";
   title: string; artist: string; album: string; duration_s: number | null; can_play: boolean; can_pause: boolean }
 interface SessionStartOptions { player_id: string; auto_stop_idle_s?: number; max_songs?: number | null;
-  start_player?: boolean; pause_player_at_end?: boolean }
+  start_player?: boolean; pause_player_at_end?: boolean; split_while_recording?: boolean }
 // RecorderStatus additions: mode ("plain" | "record_and_play" | "session"; "plain" while idle),
 // player ({ id, app_name } | null), session (LiveSession | null), note (string | null).
 interface LiveSession { folder: string; path: string; current: { title: string; artist: string; album: string } | null;

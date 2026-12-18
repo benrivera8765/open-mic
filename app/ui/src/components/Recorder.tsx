@@ -54,7 +54,7 @@ import {
 import { Note, Progress, Section, useId } from "./common";
 import { ConfirmDialog } from "./Library";
 import { AUTO_LYRICS, findLyricsOnline, LyricsChoice, type LyricsPick, lyricsRequest, NOT_FOUND_TEXT } from "./LyricsChoice";
-import { autoMakePending, markAutoMake, noLyricsSongs } from "../state/automake";
+import { autoMakeLive, autoMakePending, markAutoMake, noLyricsSongs } from "../state/automake";
 
 const METER_FLOOR_DB = -60;
 
@@ -529,7 +529,11 @@ function SessionItem({
       </div>
       {s.state === "splitting" && <Progress value={s.progress ?? 0} label={`Splitting ${s.created}`} class="rec-session__progress" />}
       {studioOk && autoMakePending(s.folder) && s.state !== "split" && s.state !== "kept_master" && (
-        <p class="hint rec-session__auto">When this recording has been split, every complete song's lyrics are looked up online and the song goes to the Studio by itself. Songs with no lyrics online are skipped.</p>
+        <p class="hint rec-session__auto">
+          {s.state === "recording" && autoMakeLive(s.folder)
+            ? "Each complete song's lyrics are looked up online and the song goes to the Studio by itself about a minute after it ends, while the recording goes on. Songs with no lyrics online are skipped."
+            : "When this recording has been split, every complete song's lyrics are looked up online and the song goes to the Studio by itself. Songs with no lyrics online are skipped."}
+        </p>
       )}
       {noLyricsLeft > 0 && (
         <Note kind="warn">
@@ -649,9 +653,12 @@ export function Recorder({ skin = false }: { skin?: boolean }) {
   const [idleS, setIdleS] = useState(() => remembered("idle", "30"));
   const [maxSongs, setMaxSongs] = useState(() => remembered("maxSongs", ""));
   const [pauseOnStop, setPauseOnStop] = useState(() => remembered("pause", "1") === "1");
-  // D-294: make the session's songs into karaoke songs by themselves once it is split.
+  // D-294, D-295: make the session's songs into karaoke songs by themselves: while it still
+  // records (each song about a minute after it ends), or once it is split.
   const [autoMake, setAutoMake] = useState(() => remembered("autoMake", "1") === "1");
+  const [autoLive, setAutoLive] = useState(() => remembered("autoMakeLive", "1") === "1");
   const autoId = useId("rec-auto");
+  const autoLiveId = useId("rec-auto-live");
   const lyricsRun = useApp((s) => s.lyricsRun);
   const idleId = useId("rec-idle");
   const maxId = useId("rec-max");
@@ -726,12 +733,13 @@ export function Recorder({ skin = false }: { skin?: boolean }) {
         max_songs: max > 0 ? max : null,
         start_player: true,
         pause_player_at_end: pauseOnStop,
+        split_while_recording: autoMake && autoLive && studioOk,
       });
       if (st.note) toast(st.note, "error");
       await refreshRecordingSessions();
       if (autoMake && studioOk) {
         const folder = st.session?.folder ?? store.get().recordingSessions.find((x) => x.state === "recording")?.folder;
-        if (folder) markAutoMake(folder);
+        if (folder) markAutoMake(folder, autoLive);
       }
     });
 
@@ -933,7 +941,24 @@ export function Recorder({ skin = false }: { skin?: boolean }) {
                           }}
                         />
                         <label for={autoId} class="field__label">
-                          Songs separately: when the recording ends, find each song's lyrics online and send it to the Studio (songs with no lyrics online are skipped)
+                          Songs separately: find each song's lyrics online and send it to the Studio (songs with no lyrics online are skipped)
+                        </label>
+                      </div>
+                    )}
+                    {studioOk && autoMake && (
+                      <div class="field field--toggle recorder__auto-live">
+                        <input
+                          id={autoLiveId}
+                          type="checkbox"
+                          checked={autoLive}
+                          onChange={(e) => {
+                            const v = (e.currentTarget as HTMLInputElement).checked;
+                            setAutoLive(v);
+                            remember("autoMakeLive", v ? "1" : "0");
+                          }}
+                        />
+                        <label for={autoLiveId} class="field__label">
+                          …while still recording: each song about a minute after it ends, so the Studio makes songs during the recording (otherwise all of them when the recording ends)
                         </label>
                       </div>
                     )}
