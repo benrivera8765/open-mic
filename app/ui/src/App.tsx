@@ -40,6 +40,7 @@ import { reportSmoke } from "./lib/smoke";
 import { errorMessage } from "./api/client";
 import { Badge, bubbleStats, JukeboxFrame, PlateButton, useResolvedMotion } from "./skin";
 import { openPicker, startPractice, togglePractice, watchOnly as practiceWatchOnly } from "./state/practice";
+import { watchAutoMake } from "./state/automake";
 
 const NAV: { screen: Screen; label: string; needsSong?: boolean }[] = [
   { screen: "library", label: "Library" },
@@ -387,6 +388,9 @@ export function App({ api, scriptStartMs }: { api: Api; scriptStartMs: number })
   const hasSong = useApp((s) => !!s.song);
   const skin = useApp((s) => s.settings?.ui.skin !== false);
   useDocumentAttributes();
+
+  // D-294: sessions recorded with "make them automatically" go to the Studio when split.
+  useEffect(() => watchAutoMake(), []);
 
   useEffect(() => {
     const started = performance.now();

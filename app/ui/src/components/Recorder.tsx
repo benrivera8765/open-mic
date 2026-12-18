@@ -53,7 +53,8 @@ import {
 } from "../state/app";
 import { Note, Progress, Section, useId } from "./common";
 import { ConfirmDialog } from "./Library";
-import { AUTO_LYRICS, LyricsChoice, type LyricsPick, lyricsRequest } from "./LyricsChoice";
+import { AUTO_LYRICS, findLyricsOnline, LyricsChoice, type LyricsPick, lyricsRequest, NOT_FOUND_TEXT } from "./LyricsChoice";
+import { autoMakePending, markAutoMake, noLyricsSongs } from "../state/automake";
 
 const METER_FLOOR_DB = -60;
 
@@ -198,6 +199,8 @@ interface RowState {
   queued: boolean;
   /** Hidden by the singer. */
   hidden: boolean;
+  /** D-294: skipped by the automatic making, no lyrics online. */
+  noLyrics?: boolean;
 }
 
 function madeFrom(song: RecordedSong, library: SongSummary[]): SongSummary | null {
@@ -236,29 +239,79 @@ function PreviewButton({ path, label }: { path: string; label: string }) {
 /** "Make a karaoke song" for one or several songs: each gets automatic or its own lyrics first. */
 function MakeSongsDialog({ songs, skin, onClose }: { songs: RecordedSong[]; skin: boolean; onClose: () => void }) {
   const [picks, setPicks] = useState<LyricsPick[]>(() => songs.map(() => AUTO_LYRICS));
+  // D-294: "Find lyrics online for all": what each song's lookup gave (null = not looked up yet).
+  const [results, setResults] = useState<("found" | "none" | "error" | null)[]>(() => songs.map(() => null));
+  const [notes, setNotes] = useState<(string | null)[]>(() => songs.map(() => null));
+  const [finding, setFinding] = useState<number | null>(null);
+  const [skipMissing, setSkipMissing] = useState(true);
   const name = (s: RecordedSong) => [s.artist, s.title].filter((x) => x.trim()).join(" – ") || s.name;
+  const searchFor = (s: RecordedSong) => ({ artist: s.artist, title: s.title, duration_s: s.track_duration_s ?? s.duration_s });
+  const missing = results.filter((r) => r === "none" || r === "error").length;
+  const findAll = async () => {
+    for (const [k, s] of songs.entries()) {
+      // Lyrics already pasted or found are kept.
+      if (picks[k].mode === "text" && picks[k].text.trim()) continue;
+      setFinding(k);
+      let result: "found" | "none" | "error" = "none";
+      let note: string | null = NOT_FOUND_TEXT;
+      try {
+        const hit = await findLyricsOnline(searchFor(s));
+        if (hit) {
+          setPicks((p) => p.map((x, j) => (j === k ? { mode: "text", text: hit.text } : x)));
+          result = "found";
+          note = `Found on ${hit.service}. Check them below; they are lined up with the singing.`;
+        }
+      } catch (err) {
+        result = "error";
+        note = errorMessage(err);
+      }
+      setResults((r) => r.map((x, j) => (j === k ? result : x)));
+      setNotes((n) => n.map((x, j) => (j === k ? note : x)));
+    }
+    setFinding(null);
+  };
+  const leftOut = (k: number) => skipMissing && (results[k] === "none" || results[k] === "error") && !(picks[k].mode === "text" && picks[k].text.trim());
+  const keep = songs.map((_, k) => !leftOut(k));
+  const count = keep.filter(Boolean).length;
   return (
     <ConfirmDialog
       skin={skin}
       danger={false}
       busyLabel="Adding…"
       title={songs.length === 1 ? `Make a karaoke song of “${name(songs[0])}”` : `Make ${songs.length} karaoke songs`}
-      confirmLabel="Add to the Studio queue"
+      confirmLabel={count === songs.length ? "Add to the Studio queue" : `Add ${count} to the Studio queue`}
       onConfirm={async () => {
-        await makeKaraokeSongs(songs, picks.map(lyricsRequest));
+        if (finding !== null || count === 0) return;
+        await makeKaraokeSongs(
+          songs.filter((_, k) => keep[k]),
+          picks.filter((_, k) => keep[k]).map(lyricsRequest),
+        );
         onClose();
       }}
       onCancel={onClose}
     >
       <p>Choose where each song's lyrics come from. Lyrics you paste are lined up with the singing. You can still change them in the Studio queue until the song's turn comes.</p>
+      {songs.length > 1 && (
+        <div class="row make-songs__find-all">
+          <button type="button" class="button button--small make-songs__find-all-button" disabled={finding !== null} onClick={() => void findAll()}>
+            {finding !== null ? `Searching… ${finding + 1} of ${songs.length}` : `Find lyrics online for all ${songs.length} songs`}
+          </button>
+          {missing > 0 && finding === null && (
+            <label class="make-songs__skip">
+              <input type="checkbox" checked={skipMissing} onChange={(e) => setSkipMissing((e.currentTarget as HTMLInputElement).checked)} /> Leave out the {missing} song{missing === 1 ? "" : "s"} with no lyrics online
+            </label>
+          )}
+        </div>
+      )}
       <div class="make-songs__list">
         {songs.map((s, k) => (
           <LyricsChoice
             key={s.path}
-            label={name(s)}
+            label={leftOut(k) ? `${name(s)} (left out)` : name(s)}
             value={picks[k]}
             onChange={(v) => setPicks((p) => p.map((x, j) => (j === k ? v : x)))}
-            search={{ artist: s.artist, title: s.title, duration_s: s.track_duration_s ?? s.duration_s }}
+            search={searchFor(s)}
+            note={notes[k]}
           />
         ))}
       </div>
@@ -300,6 +353,7 @@ function SongRow({
         {!made && song.partial_reason && <span class="rec-song__reason">{song.partial_reason}</span>}
         {!made && hint && <span class="rec-song__reason">{hint}</span>}
         {!made && song.paused_s >= 1 && <span class="rec-song__reason">Includes {formatTime(song.paused_s)} while the player was paused.</span>}
+        {!made && !queued && row.noLyrics && <span class="rec-song__reason rec-song__no-lyrics">No lyrics found online: skipped. Make it with lyrics you paste, or let the Studio find the words by listening.</span>}
       </div>
       <span
         class={`title-strip__badge rec-song__badge rec-song__badge--${badge.kind}${badge.kind === "partial" ? " title-strip__badge--warn" : ""}`}
@@ -434,6 +488,7 @@ function SessionItem({
   const made = rows.filter((r) => r.made).length;
   const hidden = rows.filter((r) => r.hidden && !r.made).length;
   const notMade = rows.filter((r) => !r.made && !r.hidden).length;
+  const noLyricsLeft = rows.filter((r) => r.noLyrics && !r.made && !r.queued && !r.hidden).length;
   const size = s.bytes ? ` (${formatBytes(s.bytes)})` : "";
   const shown = showDone ? rows : rows.filter((r) => !isDone(r));
   const canSplit = s.master_present && (s.state === "kept_master" || s.state === "failed" || s.state === "stopped");
@@ -473,6 +528,14 @@ function SessionItem({
         )}
       </div>
       {s.state === "splitting" && <Progress value={s.progress ?? 0} label={`Splitting ${s.created}`} class="rec-session__progress" />}
+      {studioOk && autoMakePending(s.folder) && s.state !== "split" && s.state !== "kept_master" && (
+        <p class="hint rec-session__auto">When this recording has been split, every complete song's lyrics are looked up online and the song goes to the Studio by itself. Songs with no lyrics online are skipped.</p>
+      )}
+      {noLyricsLeft > 0 && (
+        <Note kind="warn">
+          No lyrics were found online for {noLyricsLeft} song{noLyricsLeft === 1 ? "" : "s"}, so {noLyricsLeft === 1 ? "it was" : "they were"} skipped. Make {noLyricsLeft === 1 ? "it" : "them"} with lyrics you paste, or let the Studio find the words by listening.
+        </Note>
+      )}
       {s.message && <Note kind={s.state === "failed" ? "error" : "warn"}>{s.message}</Note>}
       <div class="row rec-session__actions">
         {tickedSongs.length > 0 ? (
@@ -586,6 +649,10 @@ export function Recorder({ skin = false }: { skin?: boolean }) {
   const [idleS, setIdleS] = useState(() => remembered("idle", "30"));
   const [maxSongs, setMaxSongs] = useState(() => remembered("maxSongs", ""));
   const [pauseOnStop, setPauseOnStop] = useState(() => remembered("pause", "1") === "1");
+  // D-294: make the session's songs into karaoke songs by themselves once it is split.
+  const [autoMake, setAutoMake] = useState(() => remembered("autoMake", "1") === "1");
+  const autoId = useId("rec-auto");
+  const lyricsRun = useApp((s) => s.lyricsRun);
   const idleId = useId("rec-idle");
   const maxId = useId("rec-max");
   const playerSelId = useId("rec-player");
@@ -662,6 +729,10 @@ export function Recorder({ skin = false }: { skin?: boolean }) {
       });
       if (st.note) toast(st.note, "error");
       await refreshRecordingSessions();
+      if (autoMake && studioOk) {
+        const folder = st.session?.folder ?? store.get().recordingSessions.find((x) => x.state === "recording")?.folder;
+        if (folder) markAutoMake(folder);
+      }
     });
 
   const live = status?.session ?? null;
@@ -675,7 +746,8 @@ export function Recorder({ skin = false }: { skin?: boolean }) {
       return next;
     });
   const views = sessions.map((s) => {
-    const rows: RowState[] = s.songs.map((song) => ({ song, made: madeFrom(song, library), queued: inStudio(song, jobs), hidden: hidden.has(hideKey(s, song)) }));
+    const skipped = new Set(noLyricsSongs(s.folder));
+    const rows: RowState[] = s.songs.map((song) => ({ song, made: madeFrom(song, library), queued: inStudio(song, jobs), hidden: hidden.has(hideKey(s, song)), noLyrics: skipped.has(song.name) }));
     const settled = s.state === "split" || s.state === "kept_master";
     return { s, rows, finished: settled && rows.length > 0 && rows.every(isDone) };
   });
@@ -848,6 +920,23 @@ export function Recorder({ skin = false }: { skin?: boolean }) {
                         }}
                       />
                     </div>
+                    {studioOk && (
+                      <div class="field field--toggle recorder__auto-make">
+                        <input
+                          id={autoId}
+                          type="checkbox"
+                          checked={autoMake}
+                          onChange={(e) => {
+                            const v = (e.currentTarget as HTMLInputElement).checked;
+                            setAutoMake(v);
+                            remember("autoMake", v ? "1" : "0");
+                          }}
+                        />
+                        <label for={autoId} class="field__label">
+                          Songs separately: when the recording ends, find each song's lyrics online and send it to the Studio (songs with no lyrics online are skipped)
+                        </label>
+                      </div>
+                    )}
                   </div>
                 )}
                 <div class="field field--toggle">
@@ -888,6 +977,11 @@ export function Recorder({ skin = false }: { skin?: boolean }) {
       {playerLink && (
         <Section title="Songs recorded separately" class="rec-sessions">
           {sessions.length === 0 && <p>None yet. Press “Record songs separately”, play an album or a playlist, and the songs appear here, one file each.</p>}
+          {lyricsRun && (
+            <p class="note rec-automake" role="status">
+              Finding lyrics online and sending songs to the Studio: {lyricsRun.done} of {lyricsRun.total} looked up · {lyricsRun.queued} sent · {lyricsRun.skipped} skipped
+            </p>
+          )}
           {doneSongs > 0 && (
             <div class="row rec-sessions__toolbar">
               <span class="rec-sessions__done">

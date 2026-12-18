@@ -1333,7 +1333,8 @@ impl Studio {
         Ok(r)
     }
 
-    /// `studio_lyrics_lookup` (only ever when the user pressed the button).
+    /// `studio_lyrics_lookup` (when the user presses the button, or for a session the user
+    /// asked to be made automatically, D-294).
     pub fn lyrics_lookup(self: &Arc<Self>, q: &Value) -> ApiResult<Value> {
         let msg = json!({
             "type": "lyrics.lookup",

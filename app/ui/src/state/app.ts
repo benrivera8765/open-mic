@@ -93,6 +93,17 @@ export interface AppState {
   tapMode: boolean;
   /** WO2: "Add practice data to all songs" while it runs (and its last report). */
   guideBatch: GuideBatchEvent | null;
+  /** D-294: a session's songs being looked up online and added to the Studio. */
+  lyricsRun: LyricsRun | null;
+}
+
+/** D-294: progress of the automatic lyrics lookup for a split session. */
+export interface LyricsRun {
+  folder: string;
+  done: number;
+  total: number;
+  queued: number;
+  skipped: number;
 }
 
 export const store = new Store<AppState>({
@@ -123,6 +134,7 @@ export const store = new Store<AppState>({
   exports: {},
   tapMode: false,
   guideBatch: null,
+  lyricsRun: null,
 });
 
 export const useApp = <T>(selector: (s: AppState) => T): T => useSelector(store, selector);

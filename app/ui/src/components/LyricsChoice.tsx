@@ -36,7 +36,38 @@ export function lrcToText(lrc: string): string {
     .join("\n");
 }
 
-export function LyricsChoice({ value, onChange, label, search }: { value: LyricsPick; onChange: (v: LyricsPick) => void; label: string; search?: LyricsSearch }) {
+/** Lyrics found online for a song (D-294): the text and the service it came from. */
+export interface FoundLyrics {
+  text: string;
+  service: string;
+}
+
+/** Looks a song up online (LRCLIB, through the Studio): its first result with words, as
+ *  plain text, or null when nothing was found. Throws when the lookup itself fails. */
+export async function findLyricsOnline(search: LyricsSearch): Promise<FoundLyrics | null> {
+  if (!search.title.trim()) return null;
+  const r = await getApiSync().studioLyricsLookup({ artist: search.artist, title: search.title, album: null, duration_s: search.duration_s });
+  const hit = r.results.find((x) => (x.plain ?? "").trim() || (x.synced_lrc ?? "").trim());
+  if (!hit) return null;
+  return { text: (hit.plain ?? "").trim() || lrcToText(hit.synced_lrc ?? ""), service: hit.service };
+}
+
+export const NOT_FOUND_TEXT = "Nothing found online for this title and artist: paste the lyrics instead, or let them be found automatically.";
+
+export function LyricsChoice({
+  value,
+  onChange,
+  label,
+  search,
+  note,
+}: {
+  value: LyricsPick;
+  onChange: (v: LyricsPick) => void;
+  label: string;
+  search?: LyricsSearch;
+  /** A result shown from outside (D-294: "Find lyrics online for all"). */
+  note?: string | null;
+}) {
   const id = useId("lyrics");
   const [found, setFound] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
@@ -46,13 +77,12 @@ export function LyricsChoice({ value, onChange, label, search }: { value: Lyrics
     setSearching(true);
     setFound(null);
     try {
-      const r = await getApiSync().studioLyricsLookup({ artist: search.artist, title: search.title, album: null, duration_s: search.duration_s });
-      const hit = r.results.find((x) => (x.plain ?? "").trim() || (x.synced_lrc ?? "").trim());
+      const hit = await findLyricsOnline(search);
       if (!hit) {
-        setFound("Nothing found online for this title and artist: paste the lyrics instead, or let them be found automatically.");
+        setFound(NOT_FOUND_TEXT);
         return;
       }
-      onChange({ mode: "text", text: (hit.plain ?? "").trim() || lrcToText(hit.synced_lrc ?? "") });
+      onChange({ mode: "text", text: hit.text });
       setFound(`Found on ${hit.service}. Check them below; they are lined up with the singing.`);
     } catch (err) {
       setFound(errorMessage(err));
@@ -74,7 +104,7 @@ export function LyricsChoice({ value, onChange, label, search }: { value: Lyrics
           {searching ? "Searching…" : "Search the web for the lyrics"}
         </button>
       )}
-      {found && <p class="hint lyrics-choice__found">{found}</p>}
+      {(found ?? note) && <p class="hint lyrics-choice__found">{found ?? note}</p>}
       {value.mode === "text" && (
         <textarea
           class="lyrics-choice__text"
