@@ -4,6 +4,11 @@ Status: **measured on this machine, 17 November 2026.** Every number below was p
 by `studio/bench/alignment_bench.py` on the RTX 5070 Ti. Raw per-song results (JSON) are
 in `$JK_BUILD/eval/jamendolyrics/_work/` (outside the repository).
 
+> **Changed by D-296 (22 December 2026):** the aligner now listens to both vocal stems and uses
+> LRC line times as guidance instead of ±1 s windows. Section 9 has the new method and
+> numbers; sections 1-8 describe and measure the aligner before it (modes (b)-(b'') and
+> sections 3 "LRC / online line times" and 5.4 no longer apply).
+
 ## Summary
 
 Word-onset error |predicted start - annotated start| on the 20 English JamendoLyrics
@@ -377,3 +382,66 @@ Model files must be in `$M/hf` first (the Studio never downloads on its own): e.
 huggingface.co at the revisions pinned in `align.MODEL_INFO` and
 `transcribe.WHISPER_MODELS`. The separation step needs the
 separation workstream's environment (`studio-venv`: demucs, einops, rotary-embedding-torch).
+
+## 9. Both vocal stems, and line times as guidance (D-296, 22 December 2026)
+
+**Why.** In the owner's library (541 songs made by the Studio, almost all timed from plain
+text) 8.3 % of the lines started more than 1.5 s from where synced lyrics put them (offset
+removed), and 150 songs had more than a tenth of their lines that far off. Two causes:
+
+1. *The aligner heard the lead vocal only.* The separation puts harmonies, and a lead sung
+   in harmony, with the backing vocals; there the lead stem is nearly silent and the words
+   went to the next place that sounded a little like them.
+2. *Repeats and unlisted singing.* Text alone cannot say which of six choruses the four in
+   the lyrics are (section 6). The lookup had the line times; the app dropped them.
+
+**Method** (`align.py`, `linetimes.py`):
+
+* Emissions are the mean of the log-probabilities of two passes: lead alone, lead + backing.
+* Between two lines a *filler* state (the best letter of the frame, minus 1 nat) may stand
+  for singing the lyrics do not list; a pause inside a line costs 0.03 nats per frame.
+* Line times are matched to the lyrics by their words. The offset of the record against the
+  recording is found from an alignment made without it: constant along stretches, a change
+  costs as much as 4 disagreeing lines. A line's first letter is then free within 0.5 s of
+  its time and costs 3 nats per second and frame beyond, at most 30; its other letters 1.5
+  nats outside the line's slot.
+* A record is followed only if the lines still agree with it afterwards (at least 55 %, or
+  35 % when it costs the singing next to nothing). Up to two records are tried.
+
+**JamendoLyrics** (20 songs, 5,693 hand-annotated words, onsets; as in section 5):
+
+| | Mean | Median | p95 | Over 0.3 s | Over 1 s | Worst |
+|---|---|---|---|---|---|---|
+| Before, text only | 0.209 s | 0.036 s | 0.468 s | 5.8 % | | 54.4 s |
+| Now, text only | 0.197 s | 0.035 s | 0.199 s | 4.2 % | 2.4 % | 54.4 s |
+| Before, line times ±0.3 s noise | 0.118 s | 0.036 s | 0.353 s | 5.2 % | | 25.5 s |
+| Now, line times ±0.3 s noise | **0.087 s** | 0.035 s | 0.188 s | **3.7 %** | 1.5 % | 6.1 s |
+
+*Wrong line times* (mean over the songs; text only 0.218 s): a tenth of the lines 4 s
+off 0.107 s, followed 20 of 20; all lines ±1.5 s 0.185 s, followed 3; stretched by 4 %
+0.180 s, followed 4; random or evenly spread times: never followed, no change. After
+following, right records agree on 65-100 % of the lines, random and even ones on 0-34 %.
+
+HuBERT-xlarge (3.9 GB more to download) in the same method: 0.119 s, both models together
+0.090 s, so the default model stays.
+
+**The library, against synced lyrics** (532 songs with a followed record, 24,869 lines, the
+offset removed by a running median; partly circular, since the same record guided them):
+lines over 1.5 s off 8.3 % -> 1.2 %, over 3 s 5.4 % -> 0.6 %; songs with more than a tenth
+of their lines over 1.5 s off 150 -> 17. With half of the line times hidden and measured on
+that half (49 songs): 10.4 % -> 4.3 %.
+
+**Independent judge.** HuBERT-xlarge, which the aligner does not use, scored how clearly
+each line's words are heard where the timing puts them ("heard" > -1.5 nats per letter,
+"not there" < -3), on the 21 songs where the guidance contradicted the singing most and on
+7 whose records an earlier, stricter rule refused:
+
+| | Heard, before | now | Not there, before | now |
+|---|---|---|---|---|
+| 21 hardest songs | 34.2 % | 37.7 % | 45.2 % | 36.5 % |
+| 7 refused before | 46.0 % | 52.5 % | 36.0 % | 32.6 % |
+
+On 10 other songs, of 27 lines that moved more than 0.7 s 15 were clearly better, 4 worse.
+
+**Not solved:** heavily processed or harmonised vocals, where neither model hears the words;
+songs in other languages than English; records for another version of a song.

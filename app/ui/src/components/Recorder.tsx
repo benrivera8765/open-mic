@@ -257,7 +257,7 @@ function MakeSongsDialog({ songs, skin, onClose }: { songs: RecordedSong[]; skin
       try {
         const hit = await findLyricsOnline(searchFor(s));
         if (hit) {
-          setPicks((p) => p.map((x, j) => (j === k ? { mode: "text", text: hit.text } : x)));
+          setPicks((p) => p.map((x, j) => (j === k ? { mode: "text", text: hit.text, lrc: hit.lrc } : x)));
           result = "found";
           note = `Found on ${hit.service}. Check them below; they are lined up with the singing.`;
         }

@@ -449,7 +449,7 @@ function upsertRecordingSession(sess: RecordingSession): void {
  * Studio form uses, with the cover given explicitly (`metadata.cover_path`).
  * Returns how many were queued.
  */
-export async function makeKaraokeSongs(songs: RecordedSong[], lyrics?: ({ mode: "auto" | "text"; text: string | null; lrc: null } | undefined)[]): Promise<number> {
+export async function makeKaraokeSongs(songs: RecordedSong[], lyrics?: ({ mode: "auto" | "text"; text: string | null; lrc: string | null } | undefined)[]): Promise<number> {
   if (!api || songs.length === 0) return 0;
   let queued = 0;
   for (const [k, song] of songs.entries()) {

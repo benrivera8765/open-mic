@@ -217,6 +217,10 @@ original audio itself is never resampled by the Studio.
 }
 ```
 
+`alignment` is free-form information about how the times were made. **(D-296)** The aligner
+writes `version` (2; absent: 1), `vocals` (`lead` or `lead+backing`) and, when line times
+from elsewhere were followed, `line_times`: `{label, lines, agree, offsets}`.
+
 - `source`: `user_text`, `lrc`, `embedded`, `online:<service>` (for example
   `online:lrclib`), or `transcribed`.
 - `checked`: false until a person has reviewed the text. Transcribed lyrics start
@@ -372,6 +376,15 @@ The rewrite needs free space for one more copy of the song (about 100-150 MB). W
 file cannot be written (read-only medium, no space, file in use), the original stays as
 it is and the reason is reported; the app may still use a guide built in memory for that
 session (docs/APP_API.md section 12.3).
+
+### 7.2 Replacing the lyrics' times in an existing file (D-296)
+
+`jksong.replace_lyrics` (Studio command `resync`) times the lyrics of a finished song again.
+It is the raw-copy rewrite of section 7.1 with other chunks replaced: `lyrics`, and `guide`
+when there is one, because its word references (section 10.4) are a cache of the lyrics'
+times; its notes, `guide.curve`, every stem, the cover, the manifest, unknown chunks and
+both settings slots stay byte-identical, and `minor` stays as it is. A song with a
+`lyrics_override` is changed in its settings slot instead (section 6), only when asked.
 
 ## 8. Versioning
 

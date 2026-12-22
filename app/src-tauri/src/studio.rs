@@ -1129,7 +1129,14 @@ impl Studio {
                 ));
             }
             job.spec["lyrics"] = if mode == "text" {
-                json!({"mode": "text", "text": text, "lrc": null, "source": null})
+                // Line times that came with the lyrics found online still guide the aligner
+                // after an edit: they are matched to the text by its words (D-296).
+                let lrc = lyrics
+                    .get("lrc")
+                    .or_else(|| job.spec["lyrics"].get("lrc"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                json!({"mode": "text", "text": text, "lrc": lrc, "source": null})
             } else {
                 json!({"mode": "auto", "text": null, "lrc": null, "source": null})
             };

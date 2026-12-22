@@ -3,6 +3,9 @@
 
 Method (own implementation, no torchaudio):
 
+0. **What is listened to.** The lead vocal alone and all the vocals together (lead plus
+   backing), averaged: the separation puts harmonies, and leads sung in harmony, with the
+   backing vocals, where the lead alone hears nothing (D-296).
 1. **Acoustic model.** A character-level CTC model (default
    ``facebook/wav2vec2-large-960h-lv60-self``, 1.26 GB; ``facebook/hubert-xlarge-ls960-ft``,
    3.85 GB, measured about the same; both Apache-2.0) turns the lead-vocal stem,
@@ -19,20 +22,22 @@ Method (own implementation, no torchaudio):
 
    * *hard anchors* (line starts fixed by the user, protocol ``realign``): the line's
      first letter starts exactly at the anchor, everything before ends before it;
-   * *line windows* (LRC / online timestamps): a line must lie within its LRC start and
-     the next LRC time, plus a margin. A constant offset of the whole LRC (another edit
-     of the song, a longer intro) is measured first and removed, because windows in the
-     wrong place are worse than none (``AlignConfig.lrc_offset_check``);
+   * *line times* (an LRC the user gave, or records of the online lyrics service) are
+     guidance, not windows: the record's offset against this recording is measured, also
+     where it changes along the song, then a line's first letter costs more the further
+     it is from its time, up to a limit. A record the singing contradicts is not
+     followed (``linetimes.py``);
    * *transcript anchors* (optional, off by default): a coarse Whisper transcript is
      matched to the lyrics by sequence alignment (Needleman-Wunsch on words); runs of at
      least three matching words become word windows, either all of them ("windows") or
      only where an unconstrained pass disagrees by seconds ("verify"). Measured not to
      help on JamendoLyrics (docs/benchmarks/alignment.md), hence off.
 
-   Line windows and anchors are what stop the aligner jumping to the wrong repeat of a
+   Line times and anchors are what stop the aligner jumping to the wrong repeat of a
    chorus. Without them the alignment is still global and monotonic, so it cannot
    reorder lines, only shift them. In silent stretches of the vocal stem letters get a
-   penalty, so lyrics are not pulled into long instrumental breaks.
+   penalty, so lyrics are not pulled into long instrumental breaks. Between two lines a
+   filler may stand for singing the lyrics do not list, at a small cost.
 4. **Held notes.** CTC marks a letter where it starts and then emits blanks. A letter
    is extended through the following blank frames *while the vocal stem is voiced*,
    up to the next letter, so a held note covers the hold but not the silence after it.
@@ -54,6 +59,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .linetimes import GuideConfig, LineGuide, guide_bias, guide_from_doc, guide_from_lines, line_offsets
 from .lyrics import Line, Lyrics, Word, make_line, parse_plain_text
 
 log = logging.getLogger(__name__)
@@ -64,6 +70,9 @@ FRAME_S = HOP / MODEL_SR
 NEG = -1e30
 
 DEFAULT_MODEL = "facebook/wav2vec2-large-960h-lv60-self"
+#: Written into ``alignment.version`` of the lyrics, so songs timed by an older aligner
+#: can be found (resync.py). 2: both vocal stems, gap filler, line times as guidance (D-296).
+ALIGNER_VERSION = 2
 # Registry information for MODELS.md / models.status (the separation stream owns the
 # registry; this is what the alignment step needs). ``time_shift_s`` is the measured
 # onset calibration of each model (median signed word-onset error on the JamendoLyrics
@@ -332,7 +341,9 @@ def ctc_viterbi(lp: np.ndarray, tokens: np.ndarray, blank_id: int, *,
                 sep_id: int | None = None, lo: np.ndarray | None = None,
                 hi: np.ndarray | None = None, token_penalty: np.ndarray | None = None,
                 blank_hi: dict[int, int] | None = None,
-                blank_cost: np.ndarray | None = None) -> np.ndarray | None:
+                blank_cost: np.ndarray | None = None,
+                fill: np.ndarray | None = None, fill_cost: np.ndarray | None = None,
+                bias: tuple[np.ndarray, np.ndarray] | None = None) -> np.ndarray | None:
     """Best CTC path of ``tokens`` through the log-probs ``lp`` (T, V).
 
     States are the usual CTC expansion: blank, tok0, blank, tok1, ..., blank (2N+1).
@@ -341,7 +352,12 @@ def ctc_viterbi(lp: np.ndarray, tokens: np.ndarray, blank_id: int, *,
     token n (used by hard anchors: token n then starts exactly at ``lo[n]``).
     ``blank_cost[n]`` (<= 0) is added, every frame, to the blank *before* token n (used to
     make long pauses inside a lyric line expensive).
-    ``token_penalty[t]`` (<= 0) is added to every token emission at frame t. Returns the
+    ``token_penalty[t]`` (<= 0) is added to every token emission at frame t.
+    ``fill[t]``: log-probability of "some letter that is not in the lyrics here"; the gap
+    before token n (n == N: after the last) may use it instead of the blank at the cost
+    ``fill_cost[n]`` per frame (inf: not allowed), so singing the lyrics do not list costs
+    little between lines. ``bias = (columns (T, K), column of each token)`` is added to
+    the token emissions (line times as guidance, linetimes.py). Returns the
     state index for every frame, or None when no path satisfies the constraints.
     """
     T = lp.shape[0]
@@ -382,6 +398,15 @@ def ctc_viterbi(lp: np.ndarray, tokens: np.ndarray, blank_id: int, *,
         bcost[0:-1:2] = np.asarray(blank_cost[:N], np.float64)
     state_tok = np.zeros(S, np.int64)
     state_tok[1::2] = tokens
+    s_fill = None
+    if fill is not None and fill_cost is not None:
+        s_fill = np.full(S, np.inf)
+        s_fill[0::2] = np.asarray(fill_cost, np.float64)
+        fill = np.asarray(fill, np.float64)
+    if bias is not None:
+        bias_cols, bias_col = bias
+        s_col = np.zeros(S, np.int64)
+        s_col[1::2] = bias_col
     # Skip transition s-2 -> s allowed into a token state whose token differs from the
     # previous token (the standard CTC rule).
     can_skip = np.zeros(S, bool)
@@ -398,7 +423,10 @@ def ctc_viterbi(lp: np.ndarray, tokens: np.ndarray, blank_id: int, *,
     cur = np.full(S + 2, NEG)
     for s in (0, 1):
         if a0 <= s <= b0 and s < S:
-            cur[s + 2] = blank[0] if s == 0 else lp[0, tokens[0]] + pen[0]
+            if s == 0:
+                cur[s + 2] = blank[0] if s_fill is None else max(blank[0], fill[0] - s_fill[0])
+            else:
+                cur[s + 2] = lp[0, tokens[0]] + pen[0] + (0.0 if bias is None else bias_cols[0, bias_col[0]])
     bps.append(np.zeros(max(0, b0 - a0 + 1), np.int8))
     prev = cur
     for t in range(1, T):
@@ -416,7 +444,13 @@ def ctc_viterbi(lp: np.ndarray, tokens: np.ndarray, blank_id: int, *,
         best = np.where(better, skip, best)
         choice[better] = 2
         tk = is_tok[a: b + 1]
-        em = np.where(tk, lp[t, state_tok[a: b + 1]] + pen[t], blank[t] + bcost[a: b + 1])
+        gap = blank[t] + bcost[a: b + 1]
+        if s_fill is not None:
+            gap = np.maximum(gap, fill[t] - s_fill[a: b + 1])
+        letters = lp[t, state_tok[a: b + 1]] + pen[t]
+        if bias is not None:
+            letters = letters + bias_cols[t, s_col[a: b + 1]]
+        em = np.where(tk, letters, gap)
         cur[sl] = best + em
         bps.append(choice)
         prev = cur
@@ -435,6 +469,36 @@ def ctc_viterbi(lp: np.ndarray, tokens: np.ndarray, blank_id: int, *,
     if path[0] not in (0, 1):
         return None
     return path
+
+
+def path_score(path: np.ndarray, lp: np.ndarray, tokens: np.ndarray, blank_id: int, *,
+               sep_id: int | None = None, token_penalty: np.ndarray | None = None,
+               blank_cost: np.ndarray | None = None, fill: np.ndarray | None = None,
+               fill_cost: np.ndarray | None = None) -> float:
+    """What the singing itself says about a path of :func:`ctc_viterbi` (its score
+    without any ``bias``), to compare alignments made with and without guidance."""
+    T, N = len(path), len(tokens)
+    n = path // 2
+    is_tok = path % 2 == 1
+    r = np.arange(T)
+    pen = np.zeros(T) if token_penalty is None else token_penalty
+    score = float(np.sum(lp[r[is_tok], tokens[n[is_tok]]].astype(np.float64) + pen[is_tok]))
+    b = ~is_tok
+    blank = lp[b, blank_id].astype(np.float64)
+    if sep_id is not None:
+        blank = np.logaddexp(blank, lp[b, sep_id].astype(np.float64))
+    if blank_cost is not None:
+        blank = blank + np.append(np.asarray(blank_cost, np.float64)[:N], 0.0)[n[b]]
+    if fill is not None and fill_cost is not None:
+        blank = np.maximum(blank, np.asarray(fill, np.float64)[b] - np.asarray(fill_cost, np.float64)[n[b]])
+    return score + float(np.sum(blank))
+
+
+def mix_log_probs(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Two listenings of the same song (lead vocal, all vocals) as one: the mean of the
+    log-probabilities, normalised again."""
+    x = (a.astype(np.float64) + b.astype(np.float64)) / 2.0
+    return (x - np.logaddexp.reduce(x, axis=1)[:, None]).astype(np.float32)
 
 
 # --------------------------------------------------------------------------------------
@@ -566,7 +630,6 @@ class Anchor:
 
 @dataclass
 class AlignConfig:
-    line_margin_s: float = 1.0        # slack around LRC line windows
     word_margin_s: float = 1.0        # slack around transcript word windows
     transcript_mode: str = "verify"   # "verify": only fix gross disagreements; "windows": all
     verify_gap_s: float = 1.0         # beyond the window slack, i.e. > 2 s off in total
@@ -575,21 +638,17 @@ class AlignConfig:
     silent_rel_db: float = -50.0      # "silent" (letters penalised) below this
     silence_penalty: float = 4.0      # nats subtracted from letters in silent frames
     hold_gap_frames: int = 3          # unvoiced frames tolerated inside a held note
-    line_gap_cost: float = 0.0        # nats per frame of pause inside a lyric line
+    line_gap_cost: float = 0.03       # nats per frame of pause inside a lyric line
+    #: Singing between two lines that the lyrics do not list (ad-libs, a chorus written
+    #: once): cost per frame of passing over it; None = only the blank, as before D-296.
+    gap_fill_cost: float | None = 1.0
     onset_backtrack_s: float = 0.0    # move a word start back over voiced pre-onset frames
     time_shift_s: float | None = None # added to every time; None = the model's calibration
     norm: str = "global"              # acoustic model input normalisation
     use_sep_as_blank: bool = True
-    # LRC / online line times that are all off by the same amount (another edit of the
-    # song, a longer intro, an LRC timed for display) would put every line window in the
-    # wrong place. Before the windows are used, an unconstrained pass measures the
-    # median offset between where each line is sung and its LRC time; when the offset is
-    # at least ``lrc_offset_min_s`` and at least ``lrc_offset_min_share`` of the lines
-    # agree with it within ``lrc_offset_agree_s``, the LRC times are moved by it.
-    lrc_offset_check: bool = True
-    lrc_offset_min_s: float = 0.3
-    lrc_offset_agree_s: float = 0.5
-    lrc_offset_min_share: float = 0.5
+    guide: GuideConfig = field(default_factory=GuideConfig)   # line times (linetimes.py)
+    guide_passes: int = 2             # times the guide's offset is measured
+    guide_tries: int = 2              # guides tried when several are given
 
 
 @dataclass
@@ -607,6 +666,8 @@ class AlignResult:
     constraint_level: str = "none"
     #: User anchors that could not be honoured (0-based line numbers); the others hold.
     dropped_anchors: list[int] = field(default_factory=list)
+    #: The line times that were followed: label, lines, agree, loss, offsets (else None).
+    guide: dict | None = None
 
 
 def _robust_peak_db(levels: np.ndarray) -> float:
@@ -627,32 +688,51 @@ class Aligner:
     def align(self, vocal: np.ndarray, sr: int, lyrics: Lyrics, *,
               anchors: list[Anchor] | None = None, use_line_times: bool = True,
               transcript: list[TranscriptWord] | None = None,
-              log_probs: np.ndarray | None = None, hooks=None) -> AlignResult:
+              log_probs: np.ndarray | None = None, hooks=None,
+              backing: np.ndarray | None = None, guides: list[LineGuide] | None = None) -> AlignResult:
         """Align ``lyrics`` to the lead vocal ``vocal`` (float, any rate, mono or stereo).
 
         ``anchors``: hard line-start constraints. ``use_line_times``: use line times
-        carried by the lyrics (LRC) as windows. ``transcript``: coarse words (e.g. from
-        Whisper) used for windows when the lyrics have no times.
+        carried by the lyrics (LRC) as guidance. ``transcript``: coarse words (e.g. from
+        Whisper) used for windows when the lyrics have no times. ``backing``: the backing
+        vocals (same rate and length); the separation puts harmonies, and parts of a lead
+        sung in harmony, there, so the words are listened for in the lead alone and in
+        all the vocals together. ``guides``: line times from other copies of the lyrics
+        (``linetimes.guides_from_records``).
         """
         cfg = self.config
         t0 = time.perf_counter()
         x16 = to_model_input(vocal, sr)
         duration = len(x16) / MODEL_SR
-        lp = log_probs if log_probs is not None else self.am.log_probs(x16, norm=cfg.norm, hooks=hooks)
+        all16 = None
+        if backing is not None and log_probs is None:
+            b16 = to_model_input(backing, sr)
+            m = min(len(x16), len(b16))
+            all16 = x16.copy()
+            all16[:m] += b16[:m]
+        if log_probs is not None:
+            lp = log_probs
+        elif all16 is None:
+            lp = self.am.log_probs(x16, norm=cfg.norm, hooks=hooks)
+        else:
+            lp = mix_log_probs(self.am.log_probs(x16, norm=cfg.norm, hooks=_half(hooks, 0.0)),
+                               self.am.log_probs(all16, norm=cfg.norm, hooks=_half(hooks, 0.5)))
         t1 = time.perf_counter()
         levels = frame_levels_db(x16, lp.shape[0])
+        all_levels = None if all16 is None else frame_levels_db(all16, lp.shape[0])
         res = align_with_log_probs(lp, levels, lyrics, vocab_ids=self.am.letter_ids,
                                    blank_id=self.am.blank_id,
                                    sep_id=self.am.sep_id if cfg.use_sep_as_blank else None,
                                    duration=duration, anchors=anchors,
                                    use_line_times=use_line_times, transcript=transcript,
-                                   config=cfg, model_name=self.am.name)
+                                   config=cfg, model_name=self.am.name,
+                                   all_levels_db=all_levels, guides=guides)
         res.seconds = {"emissions": t1 - t0, "viterbi": time.perf_counter() - t1}
         return res
 
     def realign(self, vocal: np.ndarray, sr: int, text: str, anchors: list[dict] | None = None,
                 language: str = "en", source: str = "user_text", lrc: bool = False,
-                hooks=None) -> AlignResult:
+                hooks=None, backing: np.ndarray | None = None, guide_doc: dict | None = None) -> AlignResult:
         """Protocol ``realign``: corrected text + user anchors ([{"line", "start"}]).
 
         ``line`` is taken as a 0-based index into the lines of ``text`` after
@@ -667,7 +747,29 @@ class Aligner:
         lyr.source = source  # what the app says the text came from (online:lrclib, ...)
         lyr.checked = True   # a person has just reviewed it in the sync editor
         anc = [Anchor(int(a["line"]), float(a["start"])) for a in (anchors or [])]
-        return self.align(vocal, sr, lyr, anchors=anc, use_line_times=lyr.synced, hooks=hooks)
+        # The song's present lyrics, when line times from elsewhere were followed for them,
+        # guide the corrected text the same way (the times themselves are not stored).
+        guides = None
+        if guide_doc and (guide_doc.get("alignment") or {}).get("line_times"):
+            g = guide_from_doc(lyr, guide_doc)
+            guides = [g] if g is not None else None
+        return self.align(vocal, sr, lyr, anchors=anc, use_line_times=lyr.synced, hooks=hooks,
+                          backing=backing, guides=guides)
+
+
+def _half(hooks, start: float):
+    """``hooks`` for one of two equal passes: progress 0..1 becomes start..start + 0.5."""
+    if hooks is None:
+        return None
+
+    class _H:
+        def progress(self, f, *a, **k):
+            return hooks.progress(start + 0.5 * f, *a, **k)
+
+        def __getattr__(self, name):
+            return getattr(hooks, name)
+
+    return _H()
 
 
 def _build_tokens(lyrics: Lyrics, vocab_ids: dict[str, int]):
@@ -734,8 +836,11 @@ def align_with_log_probs(lp: np.ndarray, levels_db: np.ndarray, lyrics: Lyrics, 
                          use_line_times: bool = True,
                          transcript: list[TranscriptWord] | None = None,
                          config: AlignConfig | None = None,
-                         model_name: str = DEFAULT_MODEL) -> AlignResult:
-    """Model-independent part of the alignment (testable with synthetic log-probs)."""
+                         model_name: str = DEFAULT_MODEL,
+                         all_levels_db: np.ndarray | None = None,
+                         guides: list[LineGuide] | None = None) -> AlignResult:
+    """Model-independent part of the alignment (testable with synthetic log-probs).
+    ``levels_db``: the lead vocal's level per frame; ``all_levels_db``: all the vocals'."""
     cfg = config or AlignConfig()
     warnings: list[str] = []
     T = lp.shape[0]
@@ -746,7 +851,13 @@ def align_with_log_probs(lp: np.ndarray, levels_db: np.ndarray, lyrics: Lyrics, 
     # ---- voicing from the vocal stem ---------------------------------------------------
     peak = _robust_peak_db(levels_db)
     voiced = levels_db >= peak + cfg.voiced_rel_db
-    silent = levels_db < max(peak + cfg.silent_rel_db, -90.0)
+    # Where the words are: silence of all the vocals, not of the lead alone.
+    heard, heard_peak = levels_db, peak
+    voiced_all = voiced
+    if all_levels_db is not None:
+        heard, heard_peak = all_levels_db, _robust_peak_db(all_levels_db)
+        voiced_all = heard >= heard_peak + cfg.voiced_rel_db
+    silent = heard < max(heard_peak + cfg.silent_rel_db, -90.0)
     penalty = np.where(silent, -cfg.silence_penalty, 0.0)
     # Pauses inside a line (between its letters) cost line_gap_cost per frame; pauses
     # between lines are free. Keeps a line's words together instead of letting its last
@@ -756,6 +867,17 @@ def align_with_log_probs(lp: np.ndarray, levels_db: np.ndarray, lyrics: Lyrics, 
         for n in range(1, len(tokens)):
             if owners[n].line == owners[n - 1].line:
                 blank_cost[n] = -cfg.line_gap_cost
+    fill = fill_cost = None
+    if cfg.gap_fill_cost is not None and len(tokens):
+        other = np.array(lp, np.float64)
+        other[:, [blank_id] if sep_id is None else [blank_id, sep_id]] = -np.inf
+        fill = other.max(axis=1)
+        fill_cost = np.full(len(tokens) + 1, np.inf)
+        fill_cost[0] = fill_cost[-1] = cfg.gap_fill_cost
+        for n in range(1, len(tokens)):
+            if owners[n].line != owners[n - 1].line:
+                fill_cost[n] = cfg.gap_fill_cost
+    viterbi_kw = dict(sep_id=sep_id, token_penalty=penalty, blank_cost=blank_cost, fill=fill, fill_cost=fill_cost)
 
     # Output time of frame f is f * FRAME_S + shift (the model's onset calibration), so a
     # time t given in output seconds (LRC line, user anchor) is frame (t - shift) * fps.
@@ -765,7 +887,6 @@ def align_with_log_probs(lp: np.ndarray, levels_db: np.ndarray, lyrics: Lyrics, 
     # ---- constraints -------------------------------------------------------------------
     first_tok = _first_token_of_line(owners, n_lines)
     tok_line = np.array([o.line for o in owners], np.int64)
-    lrc_shift = 0.0   # seconds added to every LRC line time (see AlignConfig.lrc_offset_check)
 
     def frames(t_s: float) -> int:
         return int(math.floor((t_s - shift) * fps))
@@ -797,25 +918,11 @@ def align_with_log_probs(lp: np.ndarray, levels_db: np.ndarray, lyrics: Lyrics, 
     def build(level: str):
         lo = np.zeros(len(tokens), np.int64)
         hi = np.full(len(tokens), T - 1, np.int64)
-        if level in ("lines", "words"):
-            if level == "lines":
-                times = [(ln.start, ln.end) for ln in lyrics.lines]
-                starts = [s for s, _ in times]
-                for li, (s, e) in enumerate(times):
-                    if s is None:
-                        continue
-                    if e is None:
-                        nxt = [x for x in starts[li + 1:] if x is not None]
-                        e = nxt[0] if nxt else None
-                    sel = tok_line == li
-                    lo[sel] = np.maximum(lo[sel], frames(s + lrc_shift - cfg.line_margin_s))
-                    if e is not None:
-                        hi[sel] = np.minimum(hi[sel], frames(e + lrc_shift + cfg.line_margin_s))
-            else:
-                for widx, (s, e) in word_windows.items():
-                    sel = tok_word == widx
-                    lo[sel] = np.maximum(lo[sel], frames(s))
-                    hi[sel] = np.minimum(hi[sel], frames(e))
+        if level == "words":
+            for widx, (s, e) in word_windows.items():
+                sel = tok_word == widx
+                lo[sel] = np.maximum(lo[sel], frames(s))
+                hi[sel] = np.minimum(hi[sel], frames(e))
         blank_hi: dict[int, int] = {}
         for a in hard:
             k = first_tok[a.line]
@@ -840,46 +947,47 @@ def align_with_log_probs(lp: np.ndarray, levels_db: np.ndarray, lyrics: Lyrics, 
     tok_word = np.array([wkey[(o.line, o.word)] for o in owners], np.int64)
     word_windows: dict[int, tuple[float, float]] = {}
 
-    levels = []
-    has_line_times = use_line_times and any(ln.start is not None for ln in lyrics.lines)
-    if has_line_times:
-        if cfg.lrc_offset_check:
-            lo0, hi0, bhi0 = build("none")
-            p0 = ctc_viterbi(lp, tokens, blank_id, sep_id=sep_id, lo=lo0, hi=hi0,
-                             token_penalty=penalty, blank_hi=bhi0, blank_cost=blank_cost)
-            if p0 is not None:
-                lrc_shift = _lrc_offset(p0, len(tokens), first_tok, lyrics, shift, cfg)
-                if lrc_shift:
-                    warnings.append(f"the line times were {-lrc_shift:+.2f} s off the vocal; "
-                                    f"moved by {lrc_shift:+.2f} s before aligning")
-        levels.append("lines")
-    elif transcript:
-        all_windows = transcript_word_windows(
-            [lyrics.lines[li].words[wi].text for li, wi in flat_words], transcript,
-            margin_s=cfg.word_margin_s)
-        if cfg.transcript_mode == "windows":
-            word_windows = all_windows
-        else:
-            # "verify": align without the transcript first, then constrain only the
-            # runs of words where the transcript disagrees by seconds.
-            lo0, hi0, bhi0 = build("none")
-            p0 = ctc_viterbi(lp, tokens, blank_id, sep_id=sep_id, lo=lo0, hi=hi0,
-                             token_penalty=penalty, blank_hi=bhi0, blank_cost=blank_cost)
-            if p0 is not None:
-                word_windows = _disagreeing_windows(p0, tok_word, all_windows, cfg, fps)
-        if word_windows:
-            levels.append("words")
-    levels.append("none")
+    def search(level: str, bias=None):
+        lo, hi, bhi = build(level)
+        return ctc_viterbi(lp, tokens, blank_id, lo=lo, hi=hi, blank_hi=bhi, bias=bias, **viterbi_kw)
+
+    own = guide_from_lines(lyrics) if use_line_times else None
+    all_guides = ([own] if own is not None else []) + list(guides or [])
     path = None
     used = "none"
-    for level in levels:
-        lo, hi, bhi = build(level)
-        path = ctc_viterbi(lp, tokens, blank_id, sep_id=sep_id, lo=lo, hi=hi,
-                           token_penalty=penalty, blank_hi=bhi, blank_cost=blank_cost)
-        if path is not None:
-            used = level
-            break
-        warnings.append(f"alignment with '{level}' constraints was impossible; relaxing")
+    guide_info: dict | None = None
+    line_times: dict[int, float] = {}     # the followed guide's times in this recording
+    if transcript and not all_guides:
+        word_windows = transcript_word_windows(
+            [lyrics.lines[li].words[wi].text for li, wi in flat_words], transcript,
+            margin_s=cfg.word_margin_s)
+        if cfg.transcript_mode != "windows":
+            # "verify": align without the transcript first, then constrain only the
+            # runs of words where the transcript disagrees by seconds.
+            p0 = search("none")
+            word_windows = {} if p0 is None else _disagreeing_windows(p0, tok_word, word_windows, cfg, fps)
+        if word_windows:
+            path = search("words")
+            if path is not None:
+                used = "words"
+            else:
+                warnings.append("alignment with 'words' constraints was impossible; relaxing")
+    if path is None:
+        path = search("none")
+    if path is not None and all_guides and len(tokens):
+        def score(p):
+            return path_score(p, lp, tokens, blank_id, **viterbi_kw)
+
+        found = _follow_guides(path, all_guides, tok_line, first_tok, shift, cfg, search, score)
+        if found is not None and found["path"] is not None:
+            path, used, line_times = found.pop("path"), "lines", found.pop("times")
+            guide_info = found
+            off = found["offsets"]
+            if own is not None and found["index"] == 0 and any(abs(o) >= 0.3 for o in off):
+                warnings.append("the line times were " + ", ".join(f"{-o:+.2f}" for o in off)
+                                + " s off the vocal; moved before aligning")
+        elif own is not None:
+            warnings.append("the line times do not fit the singing; the words were lined up without them")
     dropped: list[int] = []
     if path is None and len(tokens) and hard:
         # The user's anchors cannot all hold (for example two lines anchored closer
@@ -890,8 +998,7 @@ def align_with_log_probs(lp: np.ndarray, levels_db: np.ndarray, lyrics: Lyrics, 
         for _ in range(len(hard) + 1):
             hard = kept
             lo, hi, bhi = build("none")
-            path = ctc_viterbi(lp, tokens, blank_id, sep_id=sep_id, lo=lo, hi=hi,
-                               token_penalty=penalty, blank_hi=bhi, blank_cost=blank_cost)
+            path = ctc_viterbi(lp, tokens, blank_id, lo=lo, hi=hi, blank_hi=bhi, **viterbi_kw)
             if path is not None or not kept:
                 break
             # The counting test passed but the trellis did not: drop the last kept
@@ -938,7 +1045,16 @@ def align_with_log_probs(lp: np.ndarray, levels_db: np.ndarray, lyrics: Lyrics, 
     if aligned_units:
         next_onset[aligned_units[-1]] = T
 
-    def extend_hold(f_end: int, limit: int) -> int:
+    def voiced_for(f0: int, f1: int) -> np.ndarray:
+        """Voiced frames of the stem that carries the word sung in frames f0..f1: the
+        lead's, unless the lead is far quieter there than all the vocals (the separation
+        put this word with the backing vocals)."""
+        if all_levels_db is None:
+            return voiced
+        sl = slice(f0, max(f1, f0 + 1))
+        return voiced_all if levels_db[sl].max() < heard[sl].max() - 10.0 else voiced
+
+    def extend_hold(f_end: int, limit: int, voiced: np.ndarray) -> int:
         """Extend through voiced frames (tolerating short dips) up to ``limit``."""
         f = f_end
         gap = 0
@@ -970,18 +1086,19 @@ def align_with_log_probs(lp: np.ndarray, levels_db: np.ndarray, lyrics: Lyrics, 
                 continue
             # Onset back-tracking over voiced pre-onset frames (after the previous word).
             spans: dict[int, list[float]] = {}
+            word_voiced = voiced_for(onset[keys[0]], tok_end[keys[-1]])
             for idx, k in enumerate(keys):
                 s_f = onset[k]
                 if idx == 0 and cfg.onset_backtrack_s > 0:
                     lim = max(prev_word_end_f, s_f - int(cfg.onset_backtrack_s * fps))
                     f = s_f
-                    while f - 1 >= lim and voiced[f - 1] and path[f - 1] % 2 == 0:
+                    while f - 1 >= lim and word_voiced[f - 1] and path[f - 1] % 2 == 0:
                         f -= 1
                     s_f = f
                 if idx + 1 < len(keys):
                     e_f = onset[keys[idx + 1]]
                 else:
-                    e_f = extend_hold(tok_end[k], next_onset[k])
+                    e_f = extend_hold(tok_end[k], next_onset[k], word_voiced)
                 spans[k[2]] = [s_f, max(s_f, e_f)]
             prev_word_end_f = spans[keys[-1][2]][1]
             words_out.append(_interpolate_units(us, spans))
@@ -1014,12 +1131,12 @@ def align_with_log_probs(lp: np.ndarray, levels_db: np.ndarray, lyrics: Lyrics, 
                 n_start = line_out[nl][nw][0][0]
                 break
             run_end = j
-        # The LRC line time in frames (same time base as the aligned frames).
-        ls = lyrics.lines[li].start
-        ls_f = None if ls is None else (ls + lrc_shift - shift) * fps
+        # The followed line time in frames (same time base as the aligned frames).
+        ls = line_times.get(li, lyrics.lines[li].start if own is not None and not guide_info else None)
+        ls_f = None if ls is None else (ls - shift) * fps
         if n_start is None:
             n_start = T if ls_f is None else max(p_end, ls_f)
-        # Use the LRC line time if the line has one and it fits.
+        # Use the line's time if it has one and it fits.
         if wi == 0 and ls_f is not None and p_end <= ls_f <= n_start:
             p_end = ls_f
         run = flat[idx: run_end + 1]
@@ -1068,10 +1185,13 @@ def align_with_log_probs(lp: np.ndarray, levels_db: np.ndarray, lyrics: Lyrics, 
         "checked": bool(lyrics.checked),
         "alignment": {"method": "ctc-forced", "model": model_name,
                       "anchored_lines": bool(hard) or used in ("lines",),
-                      "constraints": used},
+                      "constraints": used, "version": ALIGNER_VERSION,
+                      "vocals": "lead" if all_levels_db is None else "lead+backing"},
         "lines": out_lines,
     }
-    return AlignResult(lyrics=doc, warnings=warnings, constraint_level=used,
+    if guide_info is not None:
+        doc["alignment"]["line_times"] = {k: guide_info[k] for k in ("label", "lines", "agree", "offsets")}
+    return AlignResult(lyrics=doc, warnings=warnings, constraint_level=used, guide=guide_info,
                        dropped_anchors=sorted(set(dropped) | set(pre_dropped)))
 
 
@@ -1113,33 +1233,66 @@ def _disagreeing_windows(path: np.ndarray, tok_word: np.ndarray,
     return out
 
 
-def _lrc_offset(path: np.ndarray, n_tokens: int, first_tok: list[int | None], lyrics: Lyrics,
-                shift: float, cfg: AlignConfig) -> float:
-    """Constant offset (seconds) to add to the LRC line times, or 0.0.
-
-    ``path`` is an alignment without line windows. For every line with an LRC time, the
-    difference between its aligned first letter and its LRC time is taken; the median
-    is used only when it is large enough to matter and most lines agree with it, so a
-    correct LRC (or one with independent per-line errors) is left alone.
-    """
-    tf = np.full(n_tokens, -1, np.int64)
+def _line_starts(path: np.ndarray, first_tok: list[int | None], shift: float) -> dict[int, float]:
+    """Start (seconds) of every line with a letter, from a path."""
     tframes = np.nonzero(path % 2 == 1)[0]
-    tidx = path[tframes] // 2
-    tf[tidx[::-1]] = tframes[::-1]          # first frame of every token
-    d = []
-    for li, ln in enumerate(lyrics.lines):
-        k = first_tok[li]
-        if ln.start is None or k is None or tf[k] < 0:
+    f = np.full(int(path.max()) // 2 + 2, -1, np.int64)
+    f[(path[tframes] // 2)[::-1]] = tframes[::-1]
+    return {li: float(f[k]) * FRAME_S + shift for li, k in enumerate(first_tok)
+            if k is not None and k < len(f) and f[k] >= 0}
+
+
+def _follow_guides(free: np.ndarray, guides: list[LineGuide], tok_line: np.ndarray,
+                   first_tok: list[int | None], shift: float, cfg: AlignConfig, search, score) -> dict | None:
+    """Align along line times from elsewhere (linetimes.py).
+
+    ``free``: the alignment without them; ``search(level, bias)`` / ``score(path)`` align
+    and judge by the singing alone. The guides that agree best with ``free`` are tried;
+    the one that costs the singing least wins, unless even that one costs too much.
+    Returns None when no guide has enough lines, else a dict whose ``path`` is None when
+    no guide was good enough."""
+    gc = cfg.guide
+    T = len(free)
+    base = _line_starts(free, first_tok, shift)
+    n_lines = max(1, len(base))
+    ranked = []
+    for gi, g in enumerate(guides):
+        ks = [k for k in sorted(g.times) if k in base]
+        if len(ks) < min(3, n_lines):
             continue
-        d.append(tf[k] * FRAME_S + shift - ln.start)
-    if len(d) < 3:
-        return 0.0
-    d = np.asarray(d)
-    med = float(np.median(d))
-    share = float(np.mean(np.abs(d - med) <= cfg.lrc_offset_agree_s))
-    if abs(med) < cfg.lrc_offset_min_s or share < cfg.lrc_offset_min_share:
-        return 0.0
-    return round(med, 3)
+        off, agree = line_offsets({k: base[k] - g.times[k] for k in ks}, gc)
+        ranked.append((agree * min(1.0, len(ks) / n_lines), -gi, off))
+    if not ranked:
+        return None
+    ranked.sort(key=lambda r: (-r[0], -r[1]))
+    free_score = score(free)
+    best = None
+    for _, ngi, off in ranked[: cfg.guide_tries]:
+        g = guides[-ngi]
+        path = None
+        for it in range(cfg.guide_passes):
+            times = {k: g.times[k] + o for k, o in off.items()}
+            ends = {k: g.ends[k] + off[k] for k in off if k in g.ends}
+            p = search("none", guide_bias(T, FRAME_S, shift, tok_line, times, ends, gc))
+            if p is None:
+                break
+            path = p
+            now = _line_starts(p, first_tok, shift)
+            new, agree = line_offsets({k: now[k] - g.times[k] for k in off}, gc)
+            if max(abs(new[k] - off[k]) for k in off) < 0.1:
+                break
+            if it + 1 < cfg.guide_passes:
+                off = new
+        if path is None:
+            continue
+        loss = (free_score - score(path)) / len(off)
+        if not gc.accepts(agree, loss):
+            continue
+        if best is None or loss < best["loss"]:
+            best = {"path": path, "times": times, "index": -ngi, "label": g.label, "lines": len(off),
+                    "agree": round(agree, 3), "loss": round(loss, 3),
+                    "offsets": sorted({round(o, 2) for o in off.values()})}
+    return best or {"path": None}
 
 
 def _interpolate_units(us: list[Unit], spans: dict[int, list[float]], whole=None) -> list[tuple[float, float]]:
@@ -1254,10 +1407,12 @@ def _set_line_start(lines: list[dict], li: int, start: float) -> None:
 def align_stage(aligner: Aligner, vocal: np.ndarray, sr: int, lyrics: Lyrics, *,
                 transcriber=None, transcript: list[TranscriptWord] | None = None,
                 anchors: list[Anchor] | None = None,
-                coarse_anchors: bool = False, hooks=None) -> AlignResult:
+                coarse_anchors: bool = False, hooks=None,
+                backing: np.ndarray | None = None, guides: list[LineGuide] | None = None) -> AlignResult:
     """Pipeline step 4 as the job runner calls it.
 
-    * Lyrics with line times (LRC, SYLT, online) are aligned within their line windows.
+    * Lyrics with line times (LRC, SYLT, online), or ``guides`` (line times of another copy
+      of the same lyrics), are aligned along those times as far as the singing agrees.
     * Everything else (plain text, transcribed lyrics) is aligned globally over the
       whole song: on JamendoLyrics this measured better than windows taken from
       Whisper's word timestamps, whose occasional errors of several seconds become
@@ -1267,7 +1422,7 @@ def align_stage(aligner: Aligner, vocal: np.ndarray, sr: int, lyrics: Lyrics, *,
     """
     if coarse_anchors and transcript is None and not lyrics.synced and transcriber is not None:
         transcript, _ = transcriber.transcribe_words(vocal, sr, lyrics.language)
-    kw = {"hooks": hooks} if hooks is not None else {}
+    kw = {k: v for k, v in (("hooks", hooks), ("backing", backing), ("guides", guides)) if v is not None}
     return aligner.align(vocal, sr, lyrics, anchors=anchors,
                          transcript=transcript if coarse_anchors else None, **kw)
 

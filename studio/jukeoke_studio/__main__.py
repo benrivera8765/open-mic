@@ -9,13 +9,16 @@
     python -I -m jukeoke_studio models list
     python -I -m jukeoke_studio models fetch [ID ...] [--verify] [--preset P]
     python -I -m jukeoke_studio separate SONG OUTDIR [--preset full|clean|permissive]
+    python -I -m jukeoke_studio resync LIBRARY [--online] [--line-times DIR] [--backup DIR] [--dry-run]
+                                     [--force] [--include-edited] [--only TEXT] [--shard K/N] [--restore]
 
 ``serve`` speaks docs/STUDIO_PROTOCOL.md on stdin/stdout. ``make`` runs one song through
 the same pipeline and prints the job report as JSON; then (Work Order 2, STUDIO_PROTOCOL
 12.3) it adds the melody guide through ``jukeoke-cli guide add`` when that program is
 found, as the app does after ``job.done``. ``models fetch`` is the developer
 way to download weights (the app uses the protocol's ``models.download``).
-``separate`` writes 32-bit float WAV stems for listening and debugging.
+``separate`` writes 32-bit float WAV stems for listening and debugging. ``resync`` times the
+lyrics of finished songs again with the current aligner (resync.py).
 
 Order of start-up matters: the options are parsed with the standard library only, then
 ``env.setup`` points every cache into ``<root>`` (portable mode) and, for ``serve`` and
@@ -82,6 +85,19 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--device", default=None)
     s.add_argument("--precision", default="fp32")
     s.add_argument("--overlap", type=int, default=None)
+    r = sub.add_parser("resync", parents=[common], help="time the lyrics of finished songs again")
+    r.add_argument("library", help="folder of .jksong files; close the app first")
+    r.add_argument("--online", action="store_true",
+                   help="look up line times on LRCLIB (sends title, artist and length)")
+    r.add_argument("--line-times", default=None, help="folder where the looked-up line times are kept")
+    r.add_argument("--backup", default=None, help="folder for the old lyrics (default: <library>-lyrics-backup)")
+    r.add_argument("--dry-run", action="store_true", help="only report what would change")
+    r.add_argument("--force", action="store_true", help="also songs timed by this version already")
+    r.add_argument("--include-edited", action="store_true", help="also songs whose lyrics were corrected in the app")
+    r.add_argument("--only", default=None, help="only songs whose file name contains this text")
+    r.add_argument("--shard", default="0/1", help="K/N: only every Nth song, starting at K (from 0)")
+    r.add_argument("--restore", action="store_true", help="put the lyrics in --backup back")
+    r.add_argument("--device", default=None)
     return ap
 
 
@@ -281,6 +297,44 @@ def _separate(args, env) -> int:
     return 0
 
 
+def _resync(args, env) -> int:
+    from . import env as studio_env
+
+    out = studio_env.claim_stdout()
+    _logging()
+    from . import resync
+
+    library = studio_env.abspath(args.library)
+    if not library.is_dir():
+        print(f"not a folder: {library}", file=sys.stderr)
+        return 2
+    backup = studio_env.abspath(args.backup) if args.backup else library.with_name(library.name + "-lyrics-backup")
+    if args.restore:
+        rows = resync.restore(library, backup)
+        for r in rows:
+            out.write_line(json.dumps(r, ensure_ascii=False))
+        return 0 if all(r["status"] == "restored" for r in rows) else 1
+    try:
+        k, n = (int(x) for x in args.shard.split("/"))
+        if not 0 <= k < n:
+            raise ValueError
+    except ValueError:
+        print("--shard must be K/N with 0 <= K < N", file=sys.stderr)
+        return 2
+
+    def factory():
+        from .pipeline import Models
+
+        return Models(env.models_dir, args.device).aligner() if args.device else Models(env.models_dir).aligner()
+
+    totals = resync.run(library, factory, online=args.online,
+                        line_times=studio_env.abspath(args.line_times) if args.line_times else None,
+                        backup=backup, dry_run=args.dry_run, force=args.force, include_edited=args.include_edited,
+                        shard=(k, n), only=args.only, report=out.write_line)
+    out.write_line(json.dumps({"totals": totals}))
+    return 1 if totals.get("failed") else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     from . import env as studio_env
@@ -288,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
     env = studio_env.setup(getattr(args, "root", None), getattr(args, "models_dir", None),
                            getattr(args, "temp_dir", None))
     return {"serve": _serve, "probe": _probe, "make": _make, "models": _models,
-            "separate": _separate}[args.cmd](args, env)
+            "separate": _separate, "resync": _resync}[args.cmd](args, env)
 
 
 if __name__ == "__main__":

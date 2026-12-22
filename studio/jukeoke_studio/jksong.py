@@ -1422,9 +1422,9 @@ def _slot_regions(f, h: dict) -> tuple[bytes, bytes]:
     return a, b
 
 
-def _kept(toc: dict) -> list[tuple]:
+def _kept(toc: dict, replaced) -> list[tuple]:
     return [(c["id"], c["type"], c["length"], c["crc32"]) for c in toc["chunks"]
-            if c["id"] not in (GUIDE_CHUNK, CURVE_CHUNK)]
+            if c["id"] not in replaced]
 
 
 def prepare_guide_rewrite(path, guide_json: bytes, curve: bytes, *, _interrupt: str | None = None) -> dict:
@@ -1433,6 +1433,14 @@ def prepare_guide_rewrite(path, guide_json: bytes, curve: bytes, *, _interrupt: 
     an existing guide replaced in place, a new one appended; the TOC; the final header
     with minor ``max(old, 1)``) and flushes it. The original is only read. Returns the
     state :func:`finish_guide_rewrite` needs."""
+    return _prepare_rewrite(path, {GUIDE_CHUNK: (GUIDE_MIME, guide_json), CURVE_CHUNK: (CURVE_MIME, curve)},
+                            _interrupt=_interrupt)
+
+
+def _prepare_rewrite(path, new: dict[str, tuple[str, bytes]], *, _interrupt: str | None = None) -> dict:
+    """The raw-copy rewrite: every chunk not in ``new`` and both slot regions are copied
+    byte for byte; the chunks in ``new`` (id -> type, data) replace those with the same id
+    in place, or are appended."""
     path = Path(path)
     tmp = path.with_name(f"{path.name}.tmp-{secrets.token_hex(8)}")
     with open(path, "rb") as src:
@@ -1464,10 +1472,8 @@ def prepare_guide_rewrite(path, guide_json: bytes, curve: bytes, *, _interrupt: 
                                     "crc32": _crc32(data)})
 
                 for i, c in enumerate(otoc["chunks"]):
-                    if c["id"] == GUIDE_CHUNK:
-                        put(GUIDE_CHUNK, GUIDE_MIME, guide_json)
-                    elif c["id"] == CURVE_CHUNK:
-                        put(CURVE_CHUNK, CURVE_MIME, curve)
+                    if c["id"] in new:
+                        put(c["id"], *new[c["id"]])
                     else:
                         _pad_to(f)
                         off = f.tell()
@@ -1487,10 +1493,9 @@ def prepare_guide_rewrite(path, guide_json: bytes, curve: bytes, *, _interrupt: 
                         entries.append(e)
                     if i == 0:
                         stop("mid_chunks")
-                if GUIDE_CHUNK not in ids:
-                    put(GUIDE_CHUNK, GUIDE_MIME, guide_json)
-                if CURVE_CHUNK not in ids:
-                    put(CURVE_CHUNK, CURVE_MIME, curve)
+                for cid, (mime, data) in new.items():
+                    if cid not in ids:
+                        put(cid, mime, data)
                 stop("before_toc")
                 # The TOC keeps "chunks" first, then the unknown top-level keys.
                 toc = {"chunks": entries, **{k: v for k, v in otoc.items() if k != "chunks"}}
@@ -1502,7 +1507,7 @@ def prepare_guide_rewrite(path, guide_json: bytes, curve: bytes, *, _interrupt: 
                 stop("before_header")
                 f.seek(0)
                 header = _encode_header(toc_off, len(tb), _crc32(tb), oh["slot_size"], file_len,
-                                        minor=max(oh["minor"], 1))
+                                        minor=max(oh["minor"], 1) if GUIDE_CHUNK in new else oh["minor"])
                 f.write(header)
                 f.flush()
                 os.fsync(f.fileno())
@@ -1517,7 +1522,7 @@ def prepare_guide_rewrite(path, guide_json: bytes, curve: bytes, *, _interrupt: 
                 except FileNotFoundError:
                     pass
     return {"original": path, "tmp": tmp, "slot_size": oh["slot_size"], "toc": toc,
-            "header": header, "file_length": file_len, "guide_crc": _crc32(guide_json), "curve_crc": _crc32(curve)}
+            "header": header, "file_length": file_len, "new_crc": {cid: _crc32(d) for cid, (_, d) in new.items()}}
 
 
 def finish_guide_rewrite(prep: dict, *, _interrupt: str | None = None) -> None:
@@ -1534,8 +1539,8 @@ def finish_guide_rewrite(prep: dict, *, _interrupt: str | None = None) -> None:
             raise GuideInterrupted(_interrupt)
         with open(path, "rb") as orig:
             oh, otoc = _read_header_toc(orig)
-            if oh["slot_size"] != prep["slot_size"] or _kept(otoc) != _kept(prep["toc"]):
-                raise Damaged("the song changed on disk while its guide was written; build again")
+            if oh["slot_size"] != prep["slot_size"] or _kept(otoc, prep["new_crc"]) != _kept(prep["toc"], prep["new_crc"]):
+                raise Damaged("the song changed on disk while it was written; build again")
             sa, sb = _slot_regions(orig, oh)
             with open(tmp, "r+b") as t:
                 t.seek(ALIGN)
@@ -1552,7 +1557,7 @@ def finish_guide_rewrite(prep: dict, *, _interrupt: str | None = None) -> None:
                 th, ttoc = _read_header_toc(t)
                 if ttoc != prep["toc"] or os.fstat(t.fileno()).st_size != prep["file_length"]:
                     raise Damaged("the temporary file does not read back as written")
-                for cid, want in ((GUIDE_CHUNK, prep["guide_crc"]), (CURVE_CHUNK, prep["curve_crc"])):
+                for cid, want in prep["new_crc"].items():
                     e = next(c for c in ttoc["chunks"] if c["id"] == cid)
                     t.seek(e["offset"])
                     if _crc32(t.read(e["length"])) != want:
@@ -1561,7 +1566,7 @@ def finish_guide_rewrite(prep: dict, *, _interrupt: str | None = None) -> None:
                     raise Damaged("settings slots did not read back")
             oh2, _ = _read_header_toc(orig)
             if oh2 != oh or _slot_regions(orig, oh2) != (sa, sb):
-                raise Damaged("the song changed on disk while its guide was written; build again")
+                raise Damaged("the song changed on disk while it was written; build again")
         if _interrupt == "before_rename":
             keep = True
             raise GuideInterrupted(_interrupt)
@@ -1588,6 +1593,30 @@ def add_guide(path, guide_json: bytes, curve: bytes, *, _interrupt: str | None =
     """Adds or replaces the guide by the raw-copy rewrite of section 7.1 (for a song
     nobody else has open). Every other chunk and both slot regions stay byte-identical."""
     prep = prepare_guide_rewrite(path, guide_json, curve, _interrupt=_interrupt)
+    finish_guide_rewrite(prep, _interrupt=_interrupt)
+
+
+def replace_lyrics(path, lyrics: dict, *, _interrupt: str | None = None) -> None:
+    """Section 7.2: new lyrics (new times) in a song nobody else has open, by the raw-copy
+    rewrite of section 7.1. Every stem, the cover, the manifest and both settings slots
+    (key, practice results) stay byte-identical. The guide's word references, a cache of
+    the lyrics' times, are made again; its notes and curve stay as they are.
+
+    For a song with a ``lyrics_override`` use :func:`update_user_state`: the override
+    wins over the chunk replaced here."""
+    song = open_song(path)
+    lid = song.manifest.get("lyrics")
+    if not lid:
+        raise MissingChunk("lyrics")
+    problems = validate_lyrics(lyrics, float(song.manifest["duration_seconds"]))
+    if problems:
+        raise ValueError("lyrics not valid: " + "; ".join(problems[:3]))
+    new = {lid: ("application/json", _json_bytes(lyrics))}
+    guide = song.guide()
+    if guide is not None and not isinstance(song.user_state.get("lyrics_override"), dict):
+        set_word_refs(guide, lyrics, False, int(song.effective_settings().get("lyrics_offset_ms") or 0))
+        new[GUIDE_CHUNK] = (GUIDE_MIME, _json_bytes(guide))
+    prep = _prepare_rewrite(path, new, _interrupt=_interrupt)
     finish_guide_rewrite(prep, _interrupt=_interrupt)
 
 

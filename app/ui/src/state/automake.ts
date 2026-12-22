@@ -194,7 +194,7 @@ async function makeSession(folder: string): Promise<void> {
       const r = await lookupSong(song);
       if (r.found) {
         try {
-          await getApiSync().studioSubmit(studioRequest(song, { mode: "text", text: r.found.text, lrc: null, source: `online:${r.found.service}` }));
+          await getApiSync().studioSubmit(studioRequest(song, { mode: "text", text: r.found.text, lrc: r.found.lrc, source: `online:${r.found.service}` }));
           setDone(folder, song.name, "sent");
           void refreshStudio();
         } catch (err) {

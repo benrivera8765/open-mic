@@ -442,11 +442,12 @@ def run_job(spec: JobSpec, ctx: JobContext, hooks_cancel: Hooks, on_progress: Pr
         if lyr is not None:
             from .align import align_stage
 
+            guides = _line_time_guides(spec, lyr, audio.shape[1] / sr)
             with ctx.gpu():
                 al = None
                 try:
                     al = models.aligner()
-                    r = align_stage(al, lead, sr, lyr, hooks=h)
+                    r = align_stage(al, lead, sr, lyr, hooks=h, backing=stems.get("backing_vocals"), guides=guides)
                     lyrics_doc = r.lyrics
                     warnings += [f"Lyrics: {w}" for w in r.warnings]
                     p = _hf_provenance(getattr(al, "am", None))
@@ -586,6 +587,18 @@ def _given_lyrics(spec: JobSpec):
         raise LyricsMissingError("The lyrics given for this song are empty (or only section headings), "
                                  "so it was not made. Paste the lyrics or choose automatic lyrics.",
                                  str(e)) from e
+
+
+def _line_time_guides(spec: JobSpec, lyr, duration: float) -> list | None:
+    """Mode ``text`` with an ``lrc`` next to it: another copy of the same lyrics that has
+    line times (the online result the text was taken from). Its times guide the aligner
+    (linetimes.py); its words are not used."""
+    lrc = (spec.lyrics or {}).get("lrc")
+    if (spec.lyrics or {}).get("mode") != "text" or not isinstance(lrc, str) or not lrc.strip():
+        return None
+    from .linetimes import guides_from_records
+
+    return guides_from_records(lyr, [{"lrc": lrc, "service": "given"}], duration) or None
 
 
 def _check_lyrics(doc: dict, duration: float, warnings: list[str]) -> dict | None:

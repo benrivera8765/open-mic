@@ -232,6 +232,12 @@ the `backing_vocals` stem is silent; see `hello.ok` `presets`).
 - `text` / `lrc`: use only what is given (fail the lyrics stage if empty).
 - `none`: instrumental, no lyrics.
 
+**(added, D-296)** Mode `text` with an `lrc` as well: the words are `text`'s; the line
+times of `lrc` (another copy of the same lyrics, e.g. the `synced_lrc` of the lookup result
+`text` came from) guide the aligner. They are matched to the text by its words, their
+offset against the recording is measured, and times the singing contradicts are not
+followed. An `lrc` that does not match is ignored.
+
 **(added)** `lyrics.source` labels where the given `lrc` / `text` came from, and is
 written to the song's lyrics as `source` (docs/SONG_FORMAT.md section 5):
 `online:<service>` (e.g. `online:lrclib` for a lookup result), `embedded` (the file's
@@ -317,7 +323,7 @@ rename that refuses to replace an existing file, so another song is never overwr
    "warnings":[],"dropped_anchors":[]}
 ```
 
-The Studio reads the lead-vocal stem from the song file and aligns the given text,
+The Studio reads the lead and backing vocal stems from the song file and aligns the given text,
 using any `anchors` (line starts the user fixed by hand) as hard constraints. The app
 stores the result in the song file's settings slot as `lyrics_override`.
 
@@ -331,7 +337,7 @@ stores the result in the song file's settings slot as `lyrics_override`.
   0-based lines whose anchors were dropped (also anchors out of time order and anchors on
   lines that do not exist) and `warnings` says why; the kept anchors hold exactly (the line
   starts at the anchor time).
-- `lyrics.mode` may be `text` or `lrc` (LRC line times then act as windows);
+- `lyrics.mode` may be `text` or `lrc` (LRC line times then guide the aligner);
   `lyrics.source` as in `job.submit`; when absent, the song's existing lyrics source is
   kept (a corrected transcription stays `transcribed`). The result has `checked: true`.
   Optional `language` (default: the song's lyrics language).

@@ -521,6 +521,10 @@ class Server:
         language = msg.get("language") if isinstance(msg.get("language"), str) else (old or {}).get("language", "en")
         sr = int(song.manifest["sample_rate"])
         lead = song.read_stem("lead_vocal")
+        try:
+            backing = song.read_stem("backing_vocals")
+        except jksong.JkSongError:
+            backing = None
         duration = lead.shape[1] / sr
         hooks = Hooks(lambda f, m: self.send({"type": "realign.progress", "id": rid, "progress": round(f, 3)}))
         models = Models(self.models_dir)
@@ -528,7 +532,7 @@ class Server:
             al = models.aligner()
             try:
                 r = al.realign(lead, sr, text, anchors, language=language or "en", source=source,
-                               lrc=(mode == "lrc"), hooks=hooks)
+                               lrc=(mode == "lrc"), hooks=hooks, backing=backing, guide_doc=old)
             except StudioError:
                 raise
             except Exception as e:  # noqa: BLE001
