@@ -28,6 +28,7 @@
 //!
 //! Lyrics are read only to attach words to notes; nothing here prints them.
 
+pub mod melody;
 pub mod singable;
 pub mod singers;
 
@@ -37,8 +38,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use jk_format::guide::{
-    CURVE_CHUNK, Curve, GUIDE_VERSION, GuideApp, GuideDoc, GuideFileState, GuideNote, GuideProvenance, GuideSource,
-    Span, Tuning, WordRef, WordsRef, round_to, round3,
+    CURVE_CHUNK, CURVE_F32, Curve, CurveField, GUIDE_VERSION, GuideApp, GuideDoc, GuideFileState, GuideNote, GuideProvenance, GuideSource,
+    Span, TAG_BACK, Tuning, WordRef, WordsRef, round_to, round3,
 };
 use jk_format::guide_write::{GuideChunks, PreparedGuide, RewriteControl, hex, is_cancelled};
 use jk_format::{ErrorKind, FormatError, Lyrics, SongFile};
@@ -432,6 +433,30 @@ fn lead_of(song: &SongFile) -> Result<(jk_format::StemInfo, jk_format::ChunkEntr
     Ok((stem, entry))
 }
 
+/// One stem as mono samples: decoded, stored gain applied, channels averaged. Progress is
+/// reported from `from` over `span`.
+fn read_mono(song: &SongFile, stem: &jk_format::StemInfo, ctl: &mut BuildControl<'_>, from: f64, span: f64) -> Result<(Vec<f32>, u32), GuideError> {
+    let reader = song.chunk_reader(&stem.chunk).map_err(|e| read_error(&e))?;
+    let mut dec = jk_format::decode::StemDecoder::new(reader, false).map_err(|e| GuideError::damaged(e.to_string()))?;
+    let ch = dec.channels.max(1);
+    let rate = dec.sample_rate;
+    let scale = stem.gain / 2f64.powi(dec.bits_per_sample as i32 - 1) / ch as f64;
+    let total = song.manifest().duration_frames.max(1);
+    let mut mono: Vec<f32> = Vec::with_capacity(total as usize);
+    let mut block = Vec::new();
+    while let Some((_, frames)) = dec.next_block(&mut block).map_err(|e| GuideError::damaged(e.to_string()))? {
+        for f in 0..frames {
+            let s: i64 = block[f * ch..(f + 1) * ch].iter().map(|&x| x as i64).sum();
+            mono.push((s as f64 * scale) as f32);
+        }
+        if mono.len() % (rate as usize * 10) < frames {
+            ctl.check()?;
+            ctl.report(from + span * mono.len() as f64 / total as f64);
+        }
+    }
+    Ok((mono, rate))
+}
+
 /// Step 1 of section 7.1: builds the guide from the song file itself (its `lead_vocal`
 /// stem and its effective lyrics). The file is only read, so the song may keep playing.
 pub fn build_for_song(path: &Path, cfg: &GuideConfig, app: &GuideApp, ctl: &mut BuildControl<'_>) -> Result<Built, GuideError> {
@@ -462,31 +487,38 @@ pub fn build_for_song(path: &Path, cfg: &GuideConfig, app: &GuideApp, ctl: &mut 
     let sha256 = hex(&sha.finalize());
     // Pass 2: decode, stored gain applied, channels averaged (a lead stem, not a
     // microphone: SONG_FORMAT 10.5).
-    let reader = song.chunk_reader(&stem.chunk).map_err(|e| read_error(&e))?;
-    let mut dec = jk_format::decode::StemDecoder::new(reader, false).map_err(|e| GuideError::damaged(e.to_string()))?;
-    let ch = dec.channels.max(1);
-    let rate = dec.sample_rate;
-    let scale = stem.gain / 2f64.powi(dec.bits_per_sample as i32 - 1) / ch as f64;
-    let total = song.manifest().duration_frames.max(1);
-    let mut mono: Vec<f32> = Vec::with_capacity(total as usize);
-    let mut block = Vec::new();
-    while let Some((_, frames)) = dec.next_block(&mut block).map_err(|e| GuideError::damaged(e.to_string()))? {
-        for f in 0..frames {
-            let s: i64 = block[f * ch..(f + 1) * ch].iter().map(|&x| x as i64).sum();
-            mono.push((s as f64 * scale) as f32);
-        }
-        if mono.len() % (rate as usize * 10) < frames {
-            ctl.check()?;
-            ctl.report(0.15 + 0.25 * mono.len() as f64 / total as f64);
-        }
-    }
+    let (mono, rate) = read_mono(&song, &stem, ctl, 0.15, 0.2)?;
     ctl.check()?;
     // The builder (pure, single-threaded).
-    let a = jk_pitch::guide::prepare(&mono, 1, rate);
+    let mut a = jk_pitch::guide::prepare(&mono, 1, rate);
     drop(mono);
-    ctl.report(0.45);
-    let curve = jk_pitch::guide::pitch_curve(&a, cfg);
+    ctl.report(0.4);
+    let mut curve = jk_pitch::guide::pitch_curve(&a, cfg);
     ctl.check()?;
+    ctl.report(0.6);
+    // The backing vocals, for the places where they carry the melody (builder 0.5.0). A
+    // song without the stem, or with a damaged one, gets its guide from the lead alone.
+    let mut filled = Vec::new();
+    // The lead's own samples, for the two-singer check below: a harmony read from the
+    // backing vocals is not a second lead singer.
+    let mut lead_samples = None;
+    if cfg.fill_margin_db > 0.0
+        && let Some(back) = song.manifest().stem("backing_vocals").cloned()
+    {
+        match read_mono(&song, &back, ctl, 0.6, 0.1) {
+            Ok((m, r)) if r == rate => {
+                let b = jk_pitch::guide::prepare(&m, 1, r);
+                drop(m);
+                let bc = jk_pitch::guide::pitch_curve(&b, cfg);
+                let own = a.samples.clone();
+                filled = jk_pitch::guide::fill_from_backing(&mut curve, &mut a, &bc, &b, cfg);
+                lead_samples = (!filled.is_empty()).then_some(own);
+            }
+            Err(e) if e.code == "cancelled" => return Err(e),
+            _ => {}
+        }
+        ctl.check()?;
+    }
     ctl.report(0.85);
     let g = jk_pitch::guide::segment(curve, &a, cfg);
     ctl.report(0.95);
@@ -510,7 +542,14 @@ pub fn build_for_song(path: &Path, cfg: &GuideConfig, app: &GuideApp, ctl: &mut 
         created_utc: jk_format::time::utc_now_iso8601(),
         seconds,
     };
-    let (mut doc, curve) = doc_from_guide(&g, &ctx);
+    let (mut doc, mut curve) = doc_from_guide(&g, &ctx);
+    if filled.iter().any(|&f| f) {
+        let mut v = vec![0.0f32; curve.frames()];
+        for (x, _) in v.iter_mut().zip(&filled).filter(|(_, f)| **f) {
+            *x = 1.0;
+        }
+        curve.fields.push(CurveField { tag: TAG_BACK, format: CURVE_F32, values: v });
+    }
     // Word references against the effective lyrics (a damaged lyrics chunk only costs
     // the references, never the guide).
     let lyrics = song.effective_lyrics().ok().flatten();
@@ -526,9 +565,15 @@ pub fn build_for_song(path: &Path, cfg: &GuideConfig, app: &GuideApp, ctl: &mut 
             .zip(l.backing_words())
             .map(|(ln, b)| singers::LineSpan { start: ln.start + off, end: ln.end + off, skip: ln.words.is_empty() || (!b.is_empty() && b.iter().all(|&x| x)) })
             .collect();
-        let midi: Vec<f32> = g.curve.f0_hz.iter().map(|&f| if f > 0.0 { jk_pitch::guide::hz_to_midi(f64::from(f)) as f32 } else { 0.0 }).collect();
+        let midi: Vec<f32> = g
+            .curve
+            .f0_hz
+            .iter()
+            .enumerate()
+            .map(|(k, &f)| if f > 0.0 && !filled.get(k).copied().unwrap_or(false) { jk_pitch::guide::hz_to_midi(f64::from(f)) as f32 } else { 0.0 })
+            .collect();
         let several = singers::credits_several(&m.title, &m.artist);
-        let s = singers::from_voice(&a.samples, a.sample_rate, &midi, g.curve.hop_s, &spans, several);
+        let s = singers::from_voice(lead_samples.as_deref().unwrap_or(&a.samples), a.sample_rate, &midi, g.curve.hop_s, &spans, several);
         if s.count == 2 {
             doc.extra.insert("singers".into(), singers::guide_entry(&s));
         }
@@ -562,25 +607,12 @@ pub fn find_singers(path: &Path) -> Result<Vec<u8>, GuideError> {
         _ => return Err(GuideError::damaged("the song has no practice data yet; open it in Practice once")),
     };
     let hop = f64::from(curve.hop_us) / 1e6;
-    let midi = curve
-        .fields
-        .iter()
-        .find(|f| &f.tag == b"MIDI")
-        .map(|f| f.values.clone())
-        .ok_or_else(|| GuideError::damaged("the practice data has no pitch curve"))?;
-    let reader = song.chunk_reader(&stem.chunk).map_err(|e| read_error(&e))?;
-    let mut dec = jk_format::decode::StemDecoder::new(reader, false).map_err(|e| GuideError::damaged(e.to_string()))?;
-    let ch = dec.channels.max(1);
-    let rate = dec.sample_rate;
-    let scale = stem.gain / 2f64.powi(dec.bits_per_sample as i32 - 1) / ch as f64;
-    let mut mono: Vec<f32> = Vec::with_capacity(song.manifest().duration_frames as usize);
-    let mut block = Vec::new();
-    while let Some((_, frames)) = dec.next_block(&mut block).map_err(|e| GuideError::damaged(e.to_string()))? {
-        for f in 0..frames {
-            let s: i64 = block[f * ch..(f + 1) * ch].iter().map(|&x| x as i64).sum();
-            mono.push((s as f64 * scale) as f32);
-        }
+    let mut midi = curve.midi().map(<[f32]>::to_vec).ok_or_else(|| GuideError::damaged("the practice data has no pitch curve"))?;
+    // Frames read from the backing vocals (builder 0.5.0) are not the lead's voice.
+    if let Some(back) = curve.field(TAG_BACK) {
+        midi.iter_mut().zip(back).filter(|(_, b)| **b > 0.0).for_each(|(m, _)| *m = 0.0);
     }
+    let (mono, rate) = read_mono(&song, &stem, &mut BuildControl { cancel: None, progress: None }, 0.0, 1.0)?;
     let a = jk_pitch::guide::prepare(&mono, 1, rate);
     drop(mono);
     let off = song.effective_settings().lyrics_offset_ms as f64 / 1000.0;

@@ -42,6 +42,9 @@ pub const CURVE_F32: u32 = 1;
 pub const TAG_MIDI: [u8; 4] = *b"MIDI";
 pub const TAG_VOIC: [u8; 4] = *b"VOIC";
 pub const TAG_LVDB: [u8; 4] = *b"LVDB";
+/// Builder 0.5.0, optional: 1 where the frame was read from the backing vocals because the
+/// lead vocal was silent there, else 0. Readers that do not know it skip it.
+pub const TAG_BACK: [u8; 4] = *b"BACK";
 /// Notes may end this far past the end of the song (section 9).
 pub const END_TOLERANCE_S: f64 = 0.05;
 /// Notes may overlap by at most this much (section 9).

@@ -567,6 +567,7 @@ by 1.1 writers:
 | `MIDI` | pitch in MIDI units with fractions, tuning included; `0.0` = unvoiced (never NaN) |
 | `VOIC` | voicing probability, 0..1 |
 | `LVDB` | level of the analysis frame, dBFS (-120 for digital silence) |
+| `BACK` | optional, written by builder 0.5.0 and later after the three above, and only when some frame needs it: `1.0` where the frame was read from the `backing_vocals` stem because the lead vocal has no pitch there, else `0.0` |
 
 Readers find fields by tag and skip unknown tags or format codes; a curve without
 `MIDI` is treated as absent. `N = floor(duration_seconds / hop) + 1`.
@@ -605,6 +606,17 @@ confident notes' offsets). Details and measurements: `docs/benchmarks/practice-g
 (Stage 0; D-236, D-237). The lyrics are read only for the word references. No model is
 used; the build takes about 1.2 s for a 4-minute vocal on one core of the build PC
 (estimated 1.7-2 s on the M1).
+
+Builder 0.5.0 (D-297) also analyses the `backing_vocals` stem when the song has one, and
+reads the frames from it where the lead has been at least 10 dB quieter and has no pitch
+for most of the stretch (a lead sung in harmony is often separated into that stem). Those
+frames are marked in `BACK`; `provenance.source` still names the lead vocal, whose change
+alone makes a guide stale. This doubles the build time.
+
+A session does not draw the stored notes as they are: jk-guide `melody` reads the notes
+from the curve again, on the song's piano keys and with the words' times (which make a
+change of note likelier, but never move or create one). A reader without that step uses
+the stored notes, as before.
 
 ### 10.6 Size
 

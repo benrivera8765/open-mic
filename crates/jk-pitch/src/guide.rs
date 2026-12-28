@@ -43,7 +43,10 @@ pub const METHOD: &str = "jk-pitch pyin+notes";
 ///
 /// 0.4.0 (owner, 2026-12-01): the same notes; the guide also says when two singers share
 /// the lead (jk-guide singers.rs, D-287), so every song's guide is rebuilt once to look.
-pub const VERSION: &str = "0.4.0";
+///
+/// 0.5.0 (owner, 2026-12-28): the backing vocals carry the melody where the lead vocal is
+/// silent (`fill_from_backing`, D-297); the curve says which frames (`BACK`).
+pub const VERSION: &str = "0.5.0";
 
 /// Tunables. [`GuideConfig::default`] is what songs use; the benchmark documents why.
 #[derive(Clone, Debug, Serialize)]
@@ -103,6 +106,19 @@ pub struct GuideConfig {
     /// `choose_octaves`: cost per dB a candidate's spectral support falls short of the best
     /// candidate's (per unit of note weight).
     pub octave_choose_spectrum: f64,
+    /// Builder 0.5.0: where the lead vocal is this much quieter (dB) than the backing
+    /// vocals, the melody is read from the backing vocals ([`fill_from_backing`]); 0 = off.
+    pub fill_margin_db: f64,
+    /// ... if the backing vocals are within this (dB) of the singing's loud level there.
+    pub fill_floor_db: f64,
+    /// Levels are compared over this long (s), so a consonant of the lead is no gap.
+    pub fill_window_s: f64,
+    /// A stretch is taken over only if the backing vocals have a pitch in at least this
+    /// share of it (drums or breath in the backing stem say nothing) ...
+    pub fill_voiced: f64,
+    /// ... and the lead in at most this share: a quiet lead with a pitch is still the lead,
+    /// and right far more often than the harmony over it.
+    pub fill_lead_voiced: f64,
 }
 
 impl GuideConfig {
@@ -127,6 +143,11 @@ impl GuideConfig {
             "octave_isolated_max_s" => self.octave_isolated_max_s = value,
             "octave_choose" => self.octave_choose = value,
             "octave_choose_spectrum" => self.octave_choose_spectrum = value,
+            "fill_margin_db" => self.fill_margin_db = value,
+            "fill_floor_db" => self.fill_floor_db = value,
+            "fill_window_s" => self.fill_window_s = value,
+            "fill_voiced" => self.fill_voiced = value,
+            "fill_lead_voiced" => self.fill_lead_voiced = value,
             _ => return false,
         }
         true
@@ -159,6 +180,11 @@ impl Default for GuideConfig {
             octave_isolated_max_s: 0.5,
             octave_choose: 1.0,
             octave_choose_spectrum: 16.0,
+            fill_margin_db: 10.0,
+            fill_floor_db: 20.0,
+            fill_window_s: 0.3,
+            fill_voiced: 0.2,
+            fill_lead_voiced: 0.5,
         }
     }
 }
@@ -278,6 +304,80 @@ pub fn pitch_curve(a: &Analysis, cfg: &GuideConfig) -> PitchCurve {
 /// Frame levels only (for a curve that came from another tracker).
 pub fn levels(a: &Analysis, cfg: &GuideConfig, frames: usize) -> Vec<f32> {
     pyin::frame_levels(&a.samples, a.sample_rate, cfg, frames)
+}
+
+/// Builder 0.5.0 (owner, 2026-12-28; DECISIONS D-297): the melody where the separation put
+/// the lead with the backing vocals. A lead sung in harmony (a whole chorus of "Cecilia")
+/// comes out of the separation in the backing stem, and the lead stem is silent there, so
+/// those words had no bars. Where the lead has been much quieter than the backing vocals
+/// for a while, and the backing vocals are clearly sung, the frames of `lead` (pitch,
+/// voicing, level) and the samples under them are taken from `backing`. Everywhere else
+/// nothing changes, so a song without such places gives the same guide. Returns the frames
+/// taken over (empty when none were).
+///
+/// Which words are the singer's is not decided here: a session draws only bars under the
+/// singer's own words (jk-guide `fit_to_words`), so "oohs" behind a resting lead stay out.
+pub fn fill_from_backing(lead: &mut PitchCurve, a: &mut Analysis, backing: &PitchCurve, b: &Analysis, cfg: &GuideConfig) -> Vec<bool> {
+    let n = lead.len().min(backing.len());
+    if cfg.fill_margin_db <= 0.0 || n == 0 || a.sample_rate != b.sample_rate {
+        return Vec::new();
+    }
+    // Power over a centred window, so one loud or silent frame decides nothing.
+    let half = ((0.5 * cfg.fill_window_s / lead.hop_s).round() as usize).max(1);
+    let smooth = |lv: &[f32]| -> Vec<f64> {
+        let mut acc = vec![0.0f64; n + 1];
+        for k in 0..n {
+            acc[k + 1] = acc[k] + 10f64.powf(f64::from(lv[k]) / 10.0);
+        }
+        (0..n)
+            .map(|k| {
+                let (p, q) = (k.saturating_sub(half), (k + half + 1).min(n));
+                10.0 * ((acc[q] - acc[p]) / (q - p) as f64 + 1e-12).log10()
+            })
+            .collect()
+    };
+    let loud = |c: &PitchCurve| -> f64 {
+        let mut v: Vec<f32> = (0..n).filter(|&k| c.f0_hz[k] > 0.0).map(|k| c.level_db[k]).collect();
+        v.sort_by(f32::total_cmp);
+        v.get(((v.len().max(1) - 1) as f64 * 0.95).round() as usize).map_or(-120.0, |&x| f64::from(x))
+    };
+    // The singing's loud level: the louder stem's.
+    let top = loud(lead).max(loud(backing));
+    let (sl, sb) = (smooth(&lead.level_db), smooth(&backing.level_db));
+    let take: Vec<bool> = (0..n).map(|k| sb[k] >= sl[k] + cfg.fill_margin_db && sb[k] >= top - cfg.fill_floor_db).collect();
+    // Only stretches long enough to hold a note.
+    let least = ((0.1 / lead.hop_s).round() as usize).max(1);
+    let mut used = vec![false; lead.len()];
+    let mut any = false;
+    let mut k = 0;
+    while k < n {
+        if !take[k] {
+            k += 1;
+            continue;
+        }
+        let from = k;
+        while k < n && take[k] {
+            k += 1;
+        }
+        let voiced = |c: &PitchCurve| c.f0_hz[from..k].iter().filter(|&&f| f > 0.0).count() as f64 / (k - from) as f64;
+        if k - from >= least && voiced(backing) >= cfg.fill_voiced && voiced(lead) <= cfg.fill_lead_voiced {
+            used[from..k].fill(true);
+            any = true;
+        }
+    }
+    if !any {
+        return Vec::new();
+    }
+    for k in (0..n).filter(|&k| used[k]) {
+        lead.f0_hz[k] = backing.f0_hz[k];
+        lead.conf[k] = backing.conf[k];
+        lead.level_db[k] = backing.level_db[k];
+        // Frame k is centred on k * hop.
+        let at = |k: f64| ((k * lead.hop_s * a.sample_rate).round().max(0.0) as usize).min(a.samples.len()).min(b.samples.len());
+        let (p, q) = (at(k as f64 - 0.5), at(k as f64 + 0.5));
+        a.samples[p..q].copy_from_slice(&b.samples[p..q]);
+    }
+    used
 }
 
 /// Stage 2: notes from a pitch curve (any tracker) plus the signal it came from (for the
@@ -698,5 +798,47 @@ mod tests {
             assert_eq!(p.len(), 1, "sr {sr}: {:?}", g.notes);
             assert!((p[0].midi - 57.3).abs() < 0.05, "sr {sr}: {}", p[0].midi);
         }
+    }
+
+    /// Both stems analysed and the backing vocals put in where the lead is silent.
+    fn filled(lead: &[f32], back: &[f32]) -> (PitchCurve, Vec<bool>, PitchCurve) {
+        let cfg = GuideConfig::default();
+        let (mut a, b) = (prepare(lead, 1, SR), prepare(back, 1, SR));
+        let own = pitch_curve(&a, &cfg);
+        let mut c = own.clone();
+        let used = fill_from_backing(&mut c, &mut a, &pitch_curve(&b, &cfg), &b, &cfg);
+        (c, used, own)
+    }
+
+    #[test]
+    fn the_backing_vocals_fill_in_where_the_lead_is_silent() {
+        // The lead sings 0-1 s and is gone; the backing vocals carry 1.2-2.2 s.
+        let lead = tone(2.5, |t| (t < 1.0).then_some(60.0));
+        let back = tone(2.5, |t| (1.2..2.2).contains(&t).then_some(64.0));
+        let (c, used, own) = filled(&lead, &back);
+        let at = |c: &PitchCurve, t: f64| c.f0_hz[(t / c.hop_s) as usize];
+        assert!((hz_to_midi(f64::from(at(&c, 0.5))) - 60.0).abs() < 0.2);
+        assert_eq!(at(&own, 1.7), 0.0);
+        assert!((hz_to_midi(f64::from(at(&c, 1.7))) - 64.0).abs() < 0.2);
+        assert!(used[(1.7 / c.hop_s) as usize] && !used[(0.5 / c.hop_s) as usize]);
+    }
+
+    #[test]
+    fn a_quiet_lead_with_a_pitch_is_never_replaced() {
+        // Harmony 14 dB over a quiet lead: the lead's own pitch stays (on the annotated
+        // singers it was right far more often than the harmony over it).
+        let lead: Vec<f32> = tone(2.0, |t| (0.2..1.8).contains(&t).then_some(60.0)).iter().map(|x| x * 0.2).collect();
+        let back = tone(2.0, |t| (0.4..1.6).contains(&t).then_some(64.0));
+        let (c, used, own) = filled(&lead, &back);
+        assert!(used.iter().all(|&u| !u), "nothing taken over");
+        assert_eq!(c.f0_hz, own.f0_hz);
+    }
+
+    #[test]
+    fn silent_backing_vocals_change_nothing() {
+        let lead = tone(1.5, |t| (t < 1.0).then_some(62.0));
+        let (c, used, own) = filled(&lead, &vec![0.0; lead.len()]);
+        assert!(used.is_empty());
+        assert_eq!((c.f0_hz, c.level_db), (own.f0_hz, own.level_db));
     }
 }

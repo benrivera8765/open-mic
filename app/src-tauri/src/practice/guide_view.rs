@@ -111,12 +111,11 @@ impl SessionGuide {
         if !doc.word_refs_valid(lyrics.as_ref(), offset_ms) {
             jk_guide::set_word_refs(&mut doc, lyrics.as_ref(), is_override, offset_ms);
         }
-        // The melody as the singer reads it: notes on piano keys, slivers folded in (D-251).
-        // Lane and grade both read this, so what is drawn is what is graded.
-        jk_guide::singable::singable(&mut doc);
-        // Bars follow the words: none where nothing is sung, none held into the echo (D-280),
-        // none under backing vocals (words in parentheses, D-282).
-        jk_guide::singable::fit_to_words(&mut doc, lyrics.as_ref(), offset_ms);
+        // The melody as the singer reads it: notes on piano keys (D-251), read from the
+        // stored pitch curve (D-297). Lane and grade both read this, so what is drawn is
+        // what is graded. Bars follow the words: none where nothing is sung, none held into
+        // the echo (D-280), none under backing vocals (words in parentheses, D-282).
+        jk_guide::melody::melody(&mut doc, curve.as_ref(), lyrics.as_ref(), is_override, offset_ms);
         let offset_s = offset_ms as f64 / 1000.0;
         let notes: Vec<ScoreNote> = doc
             .notes

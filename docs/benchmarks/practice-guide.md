@@ -689,3 +689,71 @@ No confident note (>= 0.7) moved down in any of them. Build time unchanged (1.35
 Version 0.3.0: existing guides read as "outdated" (still used for practice); Library >
 Add practice data, or `jukeoke-cli guide add --force`, rebuilds them (only the guide
 chunks are rewritten).
+
+## Builder 0.5.0 and the melody reader (owner, 2026-12-28; D-297)
+
+"Go through practice mode ... and make retroactive changes to every song if you find a way
+to improve accuracy." Two changes: the session reads its bars from the stored pitch curve
+again instead of cleaning up the stored notes (jk-guide `melody`), and the builder reads
+the backing-vocal stem where the lead has no pitch (jk-pitch `fill_from_backing`).
+
+**What was wrong.** Measured on 60 random library songs against the pitch two of three
+neural trackers (FCPE, SwiftF0, CREPE) agree on: where the pitch holds still the bars were
+98 % right, where it moves (55 % of the singing) 26 % off, and *worse* than the stored
+notes under them (18 %). So the errors were made in the cleaning: notes cut without
+knowing the song's keys, then rounded one by one and short ones folded into a neighbour.
+Separately, songs whose lead is sung in harmony had whole choruses without bars, because
+the separation puts such a lead into the backing stem.
+
+**Test material.** The 40 vocadito recordings (two annotators each) in three forms:
+alone (S); mixed with a MUSDB18 band and separated by the Studio (A); the same with two
+harmony voices (B). Bars are scored as a session draws them (`examples/wav_view`), with
+word times from the Studio's aligner on the singers' own lyrics. "Right" = within 0.75
+semitone of annotator 1. Scripts and data stay with the local build data
+(`practice2/`), as the recordings are not ours to ship.
+
+| Set | Bars | Sung time right | wrong | no bar | Sung notes right | Graded time wrong | Graded bars right |
+|---|---|---|---|---|---|---|---|
+| S alone | before | 86.0 % | 9.2 % | 4.8 % | 76.8 % | 7.7 % | 94.4 % |
+| | 0.5.0 | **90.5 %** | 5.0 % | 4.2 % | **83.2 %** | 4.1 % | 96.8 % |
+| A separated | before | 86.4 % | 9.3 % | 4.2 % | 78.1 % | 8.2 % | 93.7 % |
+| | 0.5.0 | **91.0 %** | 5.1 % | 3.9 % | **84.4 %** | 4.3 % | 96.5 % |
+| B with harmonies | before | 83.7 % | 9.5 % | 6.7 % | 75.2 % | 7.9 % | 94.3 % |
+| | 0.5.0 | **88.3 %** | 5.4 % | 6.2 % | **81.3 %** | 4.4 % | 96.4 % |
+| Annotator 2 against 1 | | 91.8 % | 4.5 % | 3.7 % | 81.4 % | | 97.1 % |
+
+The settings were chosen on S and sit on a plateau (key-change cost 5-10, cap 1.5-2.5
+semitones, half-weight speed 7-20 semitones/s all give 90.8-91.7 % in the prototype); A and
+B were scored afterwards.
+
+**Neural trackers still not needed.** The same reader on other trackers' curves (S,
+prototype): pYIN 91.2 % right, FCPE 91.6 %, CREPE 91.2 %, SwiftF0 89.2 %. The note reading was the
+weak part, not the pitch.
+
+**Choosing the backing-vocal rule.** Taking every place where the backing was 15 dB louder
+cost set B 7 points (88.3 -> 81.4 %, most of it an octave off): a quiet lead with a pitch is
+still the lead. With "the lead has no pitch in half the stretch" set B is untouched and the
+harmony songs keep most of the gain. Bars read from the backing are right 76 % of the time
+at confidence 0.5-0.6 (91 % if the octave is forgiven), 80 % and more above; which of
+several harmony voices is the tune cannot be told, so they keep the stricter grading cut.
+
+**Grading cut.** Lead notes are graded from 0.44 on the old confidence scale instead of
+0.5: the lowest cut at which no more of the graded time is wrong than before.
+
+**The owner's library** (541 songs, all rebuilt 2026-12-28; both rows with the 22 December
+word times; the pitch figures are the 60-song sample plus 13 songs chosen for harmonies or
+rap, against the neural trackers):
+
+| | Word time with a bar | Words with no bar | Bars | Sung word time right | Wrong note | Graded | Graded time wrong |
+|---|---|---|---|---|---|---|---|
+| before | 84.2 % | 10.5 % | 172,321 | 66.8 % | 14.6 % | 73.2 % | 9.5 % |
+| 0.5.0 | 86.2 % | 8.6 % | 224,503 | 71.3 % | 12.2 % | 73.4 % | 9.5 % |
+
+Words with a bar, most changed: "Cecilia" 12 -> 60 %, "After Dark" 12 -> 35 %,
+"Ms. Jackson" 10 -> 28 %, "You Spin Me Round" 57 -> 70 %. There are more bars because one
+held key over several words is now one bar per word and short notes are kept.
+
+**Still weak.** Rap and spoken lines have no bars, on purpose. A lead that is hard to tell
+from two or three equal harmony voices may show a harmony ("Cecilia": half of the new bars
+right). "DEJA VU" (dave rodgers) and "Drunken Sailor" hardly changed. Building takes
+twice as long (two stems); the whole library took 8 minutes with 7 songs at a time.

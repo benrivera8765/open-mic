@@ -459,6 +459,20 @@ pub(crate) fn align_octaves(notes: &mut [GuideNote]) -> usize {
     moved
 }
 
+/// Steps 4a and 4 for notes read from the pitch curve (`crate::melody`): every note in the
+/// octave that fits the melody round it, single spikes moved.
+pub(crate) fn settle_octaves(notes: &mut [GuideNote]) {
+    align_octaves(notes);
+    for _ in 0..4 {
+        if !fix_octave_spikes(notes) {
+            break;
+        }
+    }
+    for n in notes {
+        n.midi = (n.midi * 1000.0).round() / 1000.0;
+    }
+}
+
 /// Rewrites `doc`'s notes and spans as the singer's melody (module docs).
 pub fn singable(doc: &mut GuideDoc) {
     let tuning = doc.tuning.use_cents / 100.0;
