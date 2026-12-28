@@ -41,6 +41,8 @@ static WATCHED_FREES: AtomicU64 = AtomicU64::new(0);
 static CONTROL_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static CONVERT_DONE: AtomicBool = AtomicBool::new(false);
 static CONVERT_READY: AtomicBool = AtomicBool::new(false);
+/// Blocks the reader has taken from the ring in part 2.
+static CONVERT_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static KIND: Cell<u8> = const { Cell::new(UNKNOWN) };
@@ -148,6 +150,11 @@ fn capture_side_never_allocates() {
             }
             let mut pushed = 0u32;
             for _ in 0..200 {
+                // The ring holds 100 blocks. Never more than 50 ahead of the reader, however
+                // rarely the machine runs it (a CI runner let it fall 100 behind, D-298).
+                while u64::from(pushed) >= CONVERT_TAKEN.load(Relaxed) + 50 && ARMED.load(Relaxed) {
+                    std::thread::yield_now();
+                }
                 let host = clock::host_time_ns();
                 if producer.push_iter(480, pcm.iter().map(|&s| f32::from(s) / 32_768.0), host, 0) {
                     pushed += 1;
@@ -170,9 +177,11 @@ fn capture_side_never_allocates() {
     ARMED.store(true, Relaxed);
     // Drain while it pushes, so the ring never fills (reader on this thread).
     let mut out = Vec::with_capacity(4096);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !CONVERT_DONE.load(Relaxed) && Instant::now() < deadline {
-        while consumer.pop_block(&mut out).is_some() {}
+        while consumer.pop_block(&mut out).is_some() {
+            CONVERT_TAKEN.fetch_add(1, Relaxed);
+        }
     }
     let after = (WATCHED_ALLOCS.load(Relaxed), WATCHED_FREES.load(Relaxed));
     ARMED.store(false, Relaxed);

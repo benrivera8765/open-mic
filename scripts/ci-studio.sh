@@ -6,7 +6,8 @@
 #
 # CI runners have no NVIDIA GPU, so tests marked `gpu` are deselected
 # (pytest -m "not gpu"). Uses uv (installed by the workflow) with the lock
-# file when there is one.
+# file when there is one. pytest itself is in the optional `dev` group of
+# studio/pyproject.toml, which uv installs only when asked (D-298).
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,13 +24,13 @@ frozen=""
 echo "::group::uv sync (studio)"
 uv --version
 # shellcheck disable=SC2086
-uv sync $frozen
+uv sync $frozen --extra dev
 echo "::endgroup::"
 
 echo "::group::pytest -m \"not gpu\""
 set +e
 # shellcheck disable=SC2086
-uv run $frozen python -m pytest -m "not gpu" -q
+uv run $frozen --extra dev python -m pytest -m "not gpu" -q
 code=$?
 set -e
 echo "::endgroup::"

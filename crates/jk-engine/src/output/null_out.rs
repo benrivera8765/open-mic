@@ -2,6 +2,9 @@
 //! The null device: plays nothing, consumes audio in 10 ms buffers at the real-time
 //! rate (paced by the system clock), so the whole pipeline runs exactly as with a sound
 //! card. Used by tests, by a headless self-check, and on computers without any output.
+//! Its buffers are stamped with the time they were due, as a sound card's clock runs on
+//! evenly however late the computer gets round to filling it: a thread woken late (tens
+//! of ms on a busy CI runner) must not look like a delay in the audio (D-298).
 //!
 //! Test mode ("fast", only through `Engine::new_with_capture`): buffers are consumed as
 //! fast as the worker produces them and every buffer is appended to a capture vector.
@@ -13,6 +16,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use super::{Capture, DeviceFeed, Filler, OpenOutput, StreamInfo};
+use crate::shared::{now_ns, ns_at};
 
 /// `"null"` (48 kHz) or `"null:<rate>"`.
 pub fn parse_null_id(id: &str) -> Option<u32> {
@@ -67,6 +71,7 @@ fn run(
     let mut filler = Filler::new(feed, 2, rate);
     let mut buf = vec![0.0f32; period * 2];
     let fast = capture.as_ref().is_some_and(|c| c.1);
+    filler.shared().unpaced.store(fast, Release);
     let dt = Duration::from_secs_f64(period as f64 / rate as f64);
     let mut next = Instant::now();
     while !stop.load(Acquire) {
@@ -74,11 +79,12 @@ fn run(
             filler.shared().device_failed.store(true, Release);
             return Err("device lost (simulated)".into());
         }
-        if fast {
+        let clock_ns = if fast {
             if !filler.can_fill(period) {
                 std::thread::sleep(Duration::from_micros(200));
                 continue;
             }
+            now_ns()
         } else {
             next += dt;
             let now = Instant::now();
@@ -87,8 +93,10 @@ fn run(
             } else if now - next > Duration::from_millis(200) {
                 next = now; // the computer slept; do not catch up in a burst
             }
-        }
-        filler.fill(&mut buf, period as u32);
+            // The device's own time is its grid, however late this thread got to run.
+            ns_at(next)
+        };
+        filler.fill_at(&mut buf, period as u32, clock_ns);
         if let Some((cap, _)) = &capture
             && let Ok(mut v) = cap.lock()
         {

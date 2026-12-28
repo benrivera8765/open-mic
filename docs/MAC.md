@@ -297,6 +297,10 @@ on the stick from Windows is not quarantined and opens with a plain double-click
   2. the same self-check through `open` (like a double-click);
   3. the UI smoke test, `--smoke-test` (the web view renders; `smoke-test.json`).
 
+  A launch that has to be stopped at the timeout leaves `hang-<launch>-<pid>.txt`, what
+  every thread of the app was doing (`sample`), and the last lines of `app.log`, where the
+  self-check names each part before it starts (D-298).
+
   Crash reports and the unified log are collected. Each self-check report
   (`<stick>/Settings/selfcheck-<time>.txt`) is kept and judged by
   `scripts/ci-selfcheck-verdict.sh`: all eight items must be `[ OK ]`, the report must
@@ -414,7 +418,9 @@ facts and their sources in `docs/benchmarks/practice-mic.md` ("MAONO MaonoCaster
   to the signature), as for Screen Recording (section 8). Allow it again.
 - Apple's voice-processing input mode is not used (it would lower and reshape the app's
   own playback). Capture is cpal 0.16 on the HAL; the availability check (section 11)
-  covers the microphone code.
+  covers the microphone code. The chosen device is looked up by name, never through cpal's
+  `input_devices()`, which opens every device; and stopping the capture waits 3 s at most
+  for a driver or a permission question that does not answer (D-298).
 
 ### 12.2 The MAONO AME2 and the recommended wiring
 

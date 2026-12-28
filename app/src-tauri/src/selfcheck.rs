@@ -110,6 +110,10 @@ pub fn run(core: &Core, opts: &Options) -> SelfcheckResult {
     let mut items = Vec::new();
     let tmp = core.paths.tmp.join("selfcheck");
     let _ = std::fs::create_dir_all(&tmp);
+    // Each part is named in app.log before it starts: the report is written at the end, so
+    // a self-check that never gets there (a driver that does not answer) still says where
+    // it stopped.
+    let at = |part: &str| crate::applog::info(&format!("self-check: {part}..."));
 
     items.push(check_system(core));
     items.push(check_web_engine(opts));
@@ -132,6 +136,7 @@ pub fn run(core: &Core, opts: &Options) -> SelfcheckResult {
         ));
     }
 
+    at("output device, test tone, recorder");
     let (device_item, tone_item, recorder_item) = if tone.is_ok() {
         play_and_capture(core, &tone_path, opts.silent)
     } else {
@@ -145,6 +150,7 @@ pub fn run(core: &Core, opts: &Options) -> SelfcheckResult {
     items.push(tone_item);
     items.push(recorder_item);
 
+    at("demo song, key change");
     items.push(check_demo_song(core, &tmp));
     if tone.is_ok() {
         items.push(check_key_change(core, &tone_path, &tmp));
@@ -154,8 +160,11 @@ pub fn run(core: &Core, opts: &Options) -> SelfcheckResult {
     // (WO2, APP_API 10.1) The six practice items. None makes a sound.
     {
         use crate::practice::checks;
+        at("microphone permission");
         items.push(checks::permission(&core.practice));
+        at("microphone capture");
         items.push(checks::capture(&core.practice));
+        at("pitch tracker, practice guide, score and lane");
         items.push(checks::tracker());
         let demo = find_demo_song(core);
         let (guide_item, demo_guide) = checks::demo_guide(&core.practice, demo.as_deref());

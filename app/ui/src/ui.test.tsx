@@ -62,8 +62,8 @@ describe("functional UI on the mock", () => {
 
   it("searches without caring about accents, and Ctrl+F focuses the search", async () => {
     key("f", { ctrlKey: true });
-    await wait();
     const search = q<HTMLInputElement>("#library-search")!;
+    await until(() => document.activeElement === search);
     expect(document.activeElement).toBe(search);
     search.value = "frere";
     search.dispatchEvent(new Event("input", { bubbles: true }));

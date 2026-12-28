@@ -26,7 +26,7 @@
 # ScreenCaptureKit probe pass with a warning that the job summary repeats.
 # Steps can be switched off only explicitly (JK_SKIP_EXFAT, JK_SKIP_SCK,
 # JK_SKIP_RENDER, JK_SKIP_RENDER_COMPARE, each set to a reason); none is set here.
-# Evidence steps run even after an earlier failure, so one red step does not
+# Test and evidence steps run even after an earlier failure, so one red step does not
 # hide the others. Nothing here publishes anything; the token is read-only.
 
 name: CI
@@ -91,12 +91,15 @@ jobs:
         run: bash scripts/ci-ui.sh
 
       - name: Rust - cargo test --workspace
+        if: ${{ !cancelled() }}
         run: bash scripts/ci-test-crates.sh --workspace
 
       - name: Studio - pytest -m "not gpu"
+        if: ${{ !cancelled() }}
         run: bash scripts/ci-studio.sh
 
       - name: Portable Windows app - build + portable-mode smoke test
+        if: ${{ !cancelled() }}
         run: bash scripts/ci-build-app-windows.sh dist/Windows
 
       - name: Offline render for the cross-platform comparison
@@ -191,7 +194,7 @@ jobs:
         run: |
           pkg="$(sed -n 's/^name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/src-tauri/Cargo.toml | head -n 1)"
           [ -n "$pkg" ] || { echo "::error::app/src-tauri/Cargo.toml is missing or names no package"; exit 1; }
-          cargo test -p "$pkg"
+          cargo test -p "$pkg" --no-fail-fast
 
       - name: Audio output device for the self-check (BlackHole only if the runner has none)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

@@ -280,7 +280,13 @@ struct Worker {
     /// in the graph must not re-latch a warning the caller just cleared).
     clip_epoch: u64,
     clip_hold: u64,
+    /// Since when ([`now_ns`]) the worker has been waiting for a key cache reader.
+    feed_wait: Option<u64>,
 }
+
+/// The longest the worker waits for a key cache reader before it plays on without the
+/// cached key.
+const FEED_WAIT_NS: u64 = 2_000_000_000;
 
 /// Report a key mark to control (lock-free push; a full log is counted, never waited on).
 fn log_key(log: &mut rtrb::Producer<KeyMark>, shared: &Shared, m: KeyMark) {
@@ -469,6 +475,7 @@ impl Worker {
                 }
                 None => song.graph.reset(),
             }
+            self.feed_wait = None;
             song.resampler.reset();
             song.rs_skip = song.resampler.output_delay();
             song.needs_reset = false;
@@ -529,6 +536,24 @@ impl Worker {
                 self.shared.reader_starved.fetch_add(1, Relaxed);
             }
             return Produced::Starved;
+        }
+        // The cached key comes from a reader thread of its own, which can be behind the
+        // stems: right after a start or a seek, or on a slow stick. Wait for it as for the
+        // stems instead of dropping the cached key, which was heard as up to a second in
+        // the original key (D-298): as long as nothing of this segment has been heard yet,
+        // or enough is rendered ahead that waiting cannot cause an underrun.
+        let behind = (0..CACHE_SLOTS)
+            .any(|k| song.graph.cache_slot_in_use(k) && song.feeds[k].as_ref().is_some_and(|f| keycache::behind(f, song.song_in, BLOCK)));
+        if behind {
+            let now = now_ns();
+            let since = *self.feed_wait.get_or_insert(now);
+            let unheard = !adopted || fs & ((1 << FILLER_SEG_BITS) - 1) == 0;
+            let safe = unheard || lead >= out.ahead_frames as u64 / 2 || self.shared.unpaced.load(Relaxed);
+            if safe && now.saturating_sub(since) < FEED_WAIT_NS {
+                return Produced::Starved;
+            }
+        } else {
+            self.feed_wait = None;
         }
         let t0 = now_ns();
         let frames = avail.min(need) / width;
@@ -912,13 +937,17 @@ impl Core {
     }
 
     fn current_position(&self, ctl: &Control) -> f64 {
+        self.position_at(ctl, self.shared.dac())
+    }
+
+    /// The song position by one reading of the playback clock ([`Shared::dac`]).
+    fn position_at(&self, ctl: &Control, (pos, generation, _): (f64, u64, u64)) -> f64 {
         let Some(song) = &ctl.song else { return 0.0 };
         let dur = song.info.duration_s();
         let p = match ctl.state {
             PlaybackState::Empty => 0.0,
             PlaybackState::Ended => dur,
             _ => {
-                let (pos, generation) = self.shared.dac();
                 if generation == ctl.generation {
                     pos
                 } else {
@@ -947,7 +976,8 @@ impl Core {
                 latency_ms: lat as f64 * 1000.0 / d.info.sample_rate.max(1) as f64,
             }
         });
-        let position_s = self.current_position(ctl);
+        let dac = s.dac();
+        let position_s = self.position_at(ctl, dac);
         let mut key = ctl.key.status.clone();
         self.key_in_effect(ctl, position_s, &mut key);
         Snapshot {
@@ -960,7 +990,7 @@ impl Core {
             output_peak: if playing { [s.peak[0].load() * master, s.peak[1].load() * master] } else { [0.0; 2] },
             clipped: s.clipped.load(Relaxed),
             error: if ctl.state == PlaybackState::Error { ctl.error.clone() } else { None },
-            position_ns: if s.dac_gen.load(Acquire) == ctl.generation { s.dac_ns.load(Relaxed) } else { 0 },
+            position_ns: if dac.1 == ctl.generation { dac.2 } else { 0 },
             key,
         }
     }
@@ -971,7 +1001,7 @@ impl Core {
         while let Ok(m) = ctl.key_log.pop() {
             ctl.keys.add(m);
         }
-        let (pos, generation) = self.shared.dac();
+        let (pos, generation, _) = self.shared.dac();
         if generation != 0 && ctl.state != PlaybackState::Empty {
             ctl.keys.note_dac(generation, pos);
         }
@@ -1283,14 +1313,16 @@ impl Core {
                     };
                     let (ready, progress) = self.entry_ready(&t, from);
                     let heard_key = s.audible_semitones.load(Relaxed);
-                    if !(ended && ready) {
+                    let again = ctl.key.sent.is_none_or(|(tag, g, at)| tag != t.tag || g != ctl.generation || at.elapsed() > Duration::from_secs(1));
+                    // Ready and already handed to the worker (a finished key found at load,
+                    // say): only the switch is outstanding, nothing is being prepared.
+                    if !(ready && (ended || !again)) {
                         preparing = Some(KeyPrepare {
                             semitones: t.key.semitones,
                             reason: if heard_key == t.key.semitones { "mix".into() } else { "key".into() },
                             progress,
                         });
                     }
-                    let again = ctl.key.sent.is_none_or(|(tag, g, at)| tag != t.tag || g != ctl.generation || at.elapsed() > Duration::from_secs(1));
                     if ready && again && from < t.frames && !ended {
                         if playing {
                             match keycache::spawn_feed(t.clone(), from, ctl.generation, self.stop.clone()) {
@@ -1455,6 +1487,7 @@ impl EngineInner {
             win_fill: 0,
             clip_epoch: 0,
             clip_hold: 0,
+            feed_wait: None,
         };
         let worker = std::thread::Builder::new()
             .name("jk-render".into())

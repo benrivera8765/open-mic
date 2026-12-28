@@ -74,8 +74,10 @@ while the app is outside its folder. Rejects with `not_needed` when `folder_choi
 is false (the folder is next to the app, or developer mode).
 
 Internal commands, not for screens: `ping(text) -> { echo, uptimeMs }` (Stage 0 IPC
-check) and `smoke_report(report)` (only accepted under `--smoke-test`; camelCase
-payload kept from Stage 0).
+check), `smoke_report(report)` (only accepted under `--smoke-test`; camelCase
+payload kept from Stage 0) and `smoke_progress(step)` (only accepted under
+`--smoke-test`: one start-up step or script error, kept in `smoke-test.json` as
+`ui_progress`; D-298).
 
 ## 2. Library
 

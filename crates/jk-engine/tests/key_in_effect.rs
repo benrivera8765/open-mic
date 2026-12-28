@@ -242,7 +242,7 @@ fn key_in_effect_on_a_resampling_device_in_both_modes() {
 #[test]
 fn seeks_crossfades_and_paused_changes_report_the_key_heard() {
     let _serial = serial();
-    let song = tone_song("seek", 16.0);
+    let song = tone_song("seek", 30.0);
     let (engine, _cap) = Engine::new_with_capture(RATE, false, 1.0).unwrap();
     engine.load(&song, params(0)).unwrap();
     engine.seek(1.0);
@@ -274,22 +274,44 @@ fn seeks_crossfades_and_paused_changes_report_the_key_heard() {
     wait_for(3.0, "playing past 9 s", || engine.snapshot().position_s > 9.0);
     assert_eq!(engine.key_at(8.5, None), Some(5));
 
-    // During a crossfade: the key heard switches exactly at the published position.
-    engine.set_params(params(-7));
-    wait_for(1.0, "the switch to be scheduled", || engine.snapshot().key.pending.is_some_and(|p| p.at_s.is_some()));
-    let at = engine.snapshot().key.pending.unwrap().at_s.unwrap();
+    // During a crossfade: the key heard switches exactly at the published position, in every
+    // snapshot. A slow machine can run this thread (or the device's) too rarely to see both
+    // sides of one 40 ms crossfade, as the macOS CI runner did (D-298): then the next
+    // change is watched, up to ten of them.
     let mut seen = (0, 0);
-    let t = Instant::now();
-    while t.elapsed() < Duration::from_millis(800) {
-        let s = engine.snapshot();
-        assert_eq!(s.key.heard, if s.position_s >= at { -7 } else { 5 }, "heard at {:.4} s, switch at {at:.4} s", s.position_s);
-        if (s.position_s - at).abs() < 0.03 {
-            seen.0 += (s.position_s < at) as u32;
-            seen.1 += (s.position_s >= at) as u32;
+    let mut key = 5;
+    for _ in 0..10 {
+        let old = key;
+        key = if old == 5 { -7 } else { 5 };
+        engine.set_params(params(key));
+        let mut at = None;
+        wait_for(2.0, "the switch to be scheduled", || {
+            let k = engine.snapshot().key;
+            at = k.pending.and_then(|p| p.at_s);
+            at.is_some() || k.heard == key
+        });
+        let Some(at) = at else { continue }; // heard before this thread ran again
+        seen = (0, 0);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(800) {
+            let s = engine.snapshot();
+            assert_eq!(s.key.heard, if s.position_s >= at { key } else { old }, "heard at {:.4} s, switch at {at:.4} s", s.position_s);
+            if (s.position_s - at).abs() < 0.03 {
+                seen.0 += (s.position_s < at) as u32;
+                seen.1 += (s.position_s >= at) as u32;
+            }
+            // Near the switch a sleep could skip it altogether.
+            if (s.position_s - at).abs() < 0.15 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
-        std::thread::sleep(Duration::from_millis(1));
+        if seen.0 > 0 && seen.1 > 0 {
+            break;
+        }
     }
-    assert!(seen.0 > 0 && seen.1 > 0, "snapshots on both sides of the 40 ms crossfade ({seen:?})");
+    assert!(seen.0 > 0 && seen.1 > 0, "snapshots on both sides of a 40 ms crossfade ({seen:?})");
 
     // Paused: a key change re-renders from the paused position, which then plays in the
     // new key; there is nothing to wait for.

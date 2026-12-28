@@ -37,6 +37,11 @@ wasapi = "0.27"
 # 0.16, not 0.17+: newer cpal links macOS 14.2+ APIs (see src/output/coreaudio_out.rs).
 cpal = "0.16"
 libc = "0.2"
+# The device list, read from the Core Audio HAL (src/output/coreaudio_hal.rs); the versions
+# jk-recorder uses.
+objc2-core-audio = "0.3.2"
+objc2-core-audio-types = "0.3.2"
+objc2-core-foundation = "0.3.2"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"

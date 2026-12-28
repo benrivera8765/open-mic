@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use objc2::msg_send;
@@ -426,22 +426,37 @@ impl Capture {
     pub(super) fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.start_tx = None;
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(t) = self.thread.take() else { return };
+        // Core Audio can hold the thread inside "open" or "start" for as long as a driver
+        // or a permission question goes unanswered. The caller (practice mode, the
+        // self-check) must not hang with it: after a moment the thread is left to itself.
+        // It owns everything it uses, and ends as soon as macOS lets go (D-298).
+        let asked = Instant::now();
+        while !t.is_finished() {
+            if asked.elapsed() > STOP_WAIT {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
+        let _ = t.join();
     }
 }
 
+/// How long `stop` waits for the capture thread (it normally ends within 20 ms).
+const STOP_WAIT: Duration = Duration::from_secs(3);
+
 /// The cpal device for a HAL device: the first cpal input device with the same
 /// name and channel count (names are unique in practice; the channel count
-/// separates the rare duplicates).
+/// separates the rare duplicates). Goes by name first and never through cpal's
+/// `input_devices()`, which opens an audio unit on every device it passes: one driver
+/// that does not answer would hold up the chosen microphone for 30 s a call (D-298).
 fn find_cpal_device(
     name: &str,
     channels: u16,
 ) -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
     let host = cpal::default_host();
     let mut fallback = None;
-    for d in host.input_devices().ok()? {
+    for d in host.devices().ok()? {
         if d.name().ok().as_deref() != Some(name) {
             continue;
         }

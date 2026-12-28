@@ -1067,6 +1067,23 @@ pub(crate) enum Pull {
     Missing,
 }
 
+/// Real-time side: is the feed's reader still to deliver frames that the block
+/// `[song_in, song_in + n)` needs? False for a reader that is gone (the end of the song, or
+/// a read error): then [`pull`] decides from what is there.
+pub(crate) fn behind(feed: &CacheFeed, song_in: u64, n: usize) -> bool {
+    let end = (song_in + n as u64).min(feed.frames);
+    let from = feed.next.max(feed.from);
+    if end <= from {
+        return false;
+    }
+    // Asked first: everything a reader wrote before it left is visible after this.
+    if feed.ring.is_abandoned() {
+        return false;
+    }
+    let need = ((end - feed.next) as usize).min(feed.ring.buffer().capacity() / CHANNELS);
+    feed.ring.slots() / CHANNELS < need
+}
+
 /// Real-time side: frames `[song_in, song_in + n)` of `feed` into `buf` (planar).
 /// No allocation, no locks: ring reads only.
 pub(crate) fn pull(feed: &mut CacheFeed, song_in: u64, n: usize, buf: &mut [Vec<f32>; CHANNELS]) -> Pull {

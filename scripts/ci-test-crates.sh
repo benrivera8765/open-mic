@@ -10,6 +10,9 @@
 #   bash scripts/ci-test-crates.sh --workspace cargo test --workspace (needs
 #                                              app/ui/dist when the app crate exists)
 #
+# --no-fail-fast: cargo otherwise stops at the first test program that fails and
+# never runs the ones after it, which hid failures for weeks (D-298).
+#
 # Extra cargo arguments can be passed in JK_CARGO_TEST_ARGS (e.g. "--release").
 # Uses --locked when Cargo.lock is committed, so CI tests what the lock file says.
 
@@ -30,7 +33,7 @@ extra=${JK_CARGO_TEST_ARGS:-}
 if [ "${1:-}" = "--workspace" ]; then
     echo "::group::cargo test --workspace"
     # shellcheck disable=SC2086
-    cargo test $locked --workspace $extra
+    cargo test $locked --workspace --no-fail-fast $extra
     echo "::endgroup::"
     exit 0
 fi
@@ -44,7 +47,7 @@ for manifest in crates/*/Cargo.toml; do
     count=$((count + 1))
     echo "::group::cargo test -p $pkg"
     # shellcheck disable=SC2086
-    if cargo test $locked -p "$pkg" $extra; then
+    if cargo test $locked -p "$pkg" --no-fail-fast $extra; then
         echo "PASS $pkg"
     else
         error "cargo test -p $pkg failed"

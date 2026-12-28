@@ -433,10 +433,23 @@ fn run_prerender_phases(engine: &Engine, song: &PathBuf, cache: &PathBuf) -> Vec
     wait_for(10.0, "playing", || engine.snapshot().state == PlaybackState::Playing && engine.snapshot().position_s > 0.3);
     sleep_ms(500);
 
+    // Keys are prepared below normal priority: on a machine busy with other work the song
+    // can end first. A key is heard only while playing, so the song is played again (D-298).
+    let play_on = || {
+        if engine.snapshot().state == PlaybackState::Ended {
+            engine.play();
+        }
+    };
+
     let mut ph = Phases::start();
     let mut p = params(4);
     engine.set_params(p);
-    wait_for(120.0, "cached key +4 heard", || engine.snapshot().key.preparing.is_none() && engine.diagnostics().audible_semitones == 4);
+    let t = Instant::now();
+    while engine.snapshot().key.preparing.is_some() || engine.diagnostics().audible_semitones != 4 {
+        assert!(t.elapsed().as_secs_f64() < 120.0, "timed out after 120 s waiting for cached key +4 heard: {:?}, {:?}", engine.snapshot(), engine.diagnostics());
+        play_on();
+        sleep_ms(5);
+    }
     sleep_ms(1000);
     ph.end("key +4 prepared, then cached play");
 
@@ -452,7 +465,10 @@ fn run_prerender_phases(engine: &Engine, song: &PathBuf, cache: &PathBuf) -> Vec
     while engine.snapshot().key.preparing.is_none() && t.elapsed() < Duration::from_millis(500) {
         sleep_ms(5);
     }
-    wait_for(120.0, "new mix prepared", || engine.snapshot().key.preparing.is_none());
+    wait_for(120.0, "new mix prepared", || {
+        play_on();
+        engine.snapshot().key.preparing.is_none()
+    });
     sleep_ms(800);
     p.drums = 0.4; // stays live in prerender mode
     engine.set_params(p);
@@ -461,7 +477,10 @@ fn run_prerender_phases(engine: &Engine, song: &PathBuf, cache: &PathBuf) -> Vec
 
     p.semitones = 0;
     engine.set_params(p);
-    wait_for(10.0, "key 0", || engine.diagnostics().audible_semitones == 0);
+    wait_for(10.0, "key 0", || {
+        play_on();
+        engine.diagnostics().audible_semitones == 0
+    });
     sleep_ms(500);
     ph.end("back to key 0 (bypass)");
     ph.finish("prerender key mode", engine)

@@ -24,7 +24,9 @@
 #           Translocation can start it): the bundled resources must still be found.
 #      The app writes its reports into <stick>/Settings/ and quits by itself. Each
 #      self-check report is judged by scripts/ci-selfcheck-verdict.sh.
-#   5. Collects the reports, crash logs and recent log lines into OUT_DIR.
+#   5. Collects the reports, crash logs and recent log lines into OUT_DIR. A launch
+#      that has to be stopped after the timeout also leaves hang-<launch>.txt: what
+#      every thread of the app was doing at that moment (macOS `sample`).
 #
 # Self-check contract (app/src-tauri/src/lib.rs, selfcheck.rs): `--selfcheck` runs the
 # eight items, writes <root>/Settings/selfcheck-<local time>.txt and exits 0 (passed) or
@@ -81,13 +83,27 @@ fi
 name="$(basename "$app")"
 exe_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
 
-# run_with_timeout SECONDS CMD...: bash 3.2 has no `timeout`; returns 124 on timeout.
+# hang_evidence LABEL: what the app was doing when its time ran out (D-298). Launch b's
+# own child is `open`, so the app is found by its executable path.
+hang_evidence() {
+    local label="$1" p
+    for p in $(pgrep -f "/$name/Contents/MacOS/$exe_name"); do
+        sample "$p" 3 -file "$out/hang-$label-$p.txt" >/dev/null 2>&1 || true
+        echo "--- $label timed out; threads of process $p (full: hang-$label-$p.txt)"
+        head -n 150 "$out/hang-$label-$p.txt" 2>/dev/null || true
+    done
+    echo "--- last lines of app.log"
+    find "$mnt/Settings" -maxdepth 2 -name 'app.log' -exec tail -n 30 {} \; 2>/dev/null || true
+}
+
+# run_with_timeout LABEL SECONDS CMD...: bash 3.2 has no `timeout`; returns 124 on timeout.
 run_with_timeout() {
-    local secs="$1"; shift
+    local label="$1" secs="$2"; shift 2
     "$@" &
     local pid=$! waited=0
     while kill -0 "$pid" 2>/dev/null; do
         if [ "$waited" -ge "$secs" ]; then
+            hang_evidence "$label"
             kill -TERM "$pid" 2>/dev/null; sleep 2; kill -KILL "$pid" 2>/dev/null
             wait "$pid" 2>/dev/null
             return 124
@@ -198,7 +214,7 @@ judge_selfcheck() {
 echo "::group::launch a: self-check, executable directly from exFAT"
 rm -rf "$mnt/Settings"; mkdir -p "$mnt/Settings"
 # shellcheck disable=SC2086  # selfcheck_args is a list of words
-run_with_timeout "$timeout_s" "$stick_app/Contents/MacOS/$exe_name" $selfcheck_args > "$out/launch-direct.log" 2>&1
+run_with_timeout launch-direct "$timeout_s" "$stick_app/Contents/MacOS/$exe_name" $selfcheck_args > "$out/launch-direct.log" 2>&1
 code_a=$?
 cat "$out/launch-direct.log"
 echo "::endgroup::"
@@ -208,7 +224,7 @@ judge_selfcheck launch-direct "$code_a"
 echo "::group::launch b: self-check through LaunchServices (open), like a double-click"
 rm -rf "$mnt/Settings"; mkdir -p "$mnt/Settings"
 # shellcheck disable=SC2086
-run_with_timeout "$timeout_s" open -W -n "$stick_app" --args $selfcheck_args > "$out/launch-open.log" 2>&1
+run_with_timeout launch-open "$timeout_s" open -W -n "$stick_app" --args $selfcheck_args > "$out/launch-open.log" 2>&1
 code_b=$?
 cat "$out/launch-open.log"
 echo "::endgroup::"
@@ -225,7 +241,7 @@ rm -rf "$mnt/Settings"; mkdir -p "$mnt/Settings"
 link_dir="$(mktemp -d)/stick-link"
 ln -s "$mnt" "$link_dir"
 # shellcheck disable=SC2086
-run_with_timeout "$timeout_s" "$link_dir/Mac/$name/Contents/MacOS/$exe_name" $selfcheck_args > "$out/launch-symlink.log" 2>&1
+run_with_timeout launch-symlink "$timeout_s" "$link_dir/Mac/$name/Contents/MacOS/$exe_name" $selfcheck_args > "$out/launch-symlink.log" 2>&1
 code_d=$?
 cat "$out/launch-symlink.log"
 echo "::endgroup::"
@@ -237,7 +253,7 @@ if [ -n "$smoke_args" ]; then
     echo "::group::launch c: UI smoke test, executable directly from exFAT"
     rm -rf "$mnt/Settings"; mkdir -p "$mnt/Settings"
     # shellcheck disable=SC2086
-    run_with_timeout "$timeout_s" "$stick_app/Contents/MacOS/$exe_name" $smoke_args > "$out/launch-smoke.log" 2>&1
+    run_with_timeout launch-smoke "$timeout_s" "$stick_app/Contents/MacOS/$exe_name" $smoke_args > "$out/launch-smoke.log" 2>&1
     code_c=$?
     cat "$out/launch-smoke.log"
     echo "::endgroup::"
@@ -249,6 +265,7 @@ if [ -n "$smoke_args" ]; then
     else
         note "launch c (UI smoke test from exFAT): FAILED (exit $code_c; smoke-test.json $([ -f "$out/launch-smoke-smoke-test.json" ] && echo written || echo missing))"
         echo "::error::the UI smoke test from exFAT failed (exit $code_c)"
+        cat "$out/launch-smoke-smoke-test.json" 2>/dev/null || true
         failures=$((failures + 1))
     fi
 fi

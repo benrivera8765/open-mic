@@ -5,7 +5,8 @@
 //!   (Realtek(R) Audio)"), endpoint ids, shared-mode mix format and whether any
 //!   exclusive-mode format is accepted. Runs on a short-lived thread of its own so the
 //!   caller's COM apartment (often the UI thread's STA) is never touched.
-//! * macOS: cpal 0.16 output devices; the id is the device name.
+//! * macOS: the Core Audio HAL's devices, read without opening any of them
+//!   (`output::coreaudio_hal`); the id is the device name (cpal 0.16 has no other).
 
 use crate::api::{DeviceInfo, EngineError};
 
@@ -75,24 +76,16 @@ fn windows_list() -> Result<Vec<DeviceInfo>, EngineError> {
 
 #[cfg(target_os = "macos")]
 fn macos_list() -> Result<Vec<DeviceInfo>, EngineError> {
-    use cpal::traits::{DeviceTrait, HostTrait};
-    let host = cpal::default_host();
-    let default_name = host.default_output_device().and_then(|d| d.name().ok());
-    let mut out = Vec::new();
-    for dev in host.output_devices().map_err(enum_err)? {
-        let Ok(name) = dev.name() else { continue };
-        let (rate, ch) = match dev.default_output_config() {
-            Ok(c) => (c.sample_rate().0, c.channels()),
-            Err(_) => continue, // not an output we can open
-        };
-        out.push(DeviceInfo {
-            is_default: default_name.as_deref() == Some(name.as_str()),
-            id: name.clone(),
-            name,
-            sample_rate: rate,
-            channels: ch,
+    let devices = crate::output::coreaudio_hal::output_devices().map_err(enum_err)?;
+    Ok(devices
+        .into_iter()
+        .map(|d| DeviceInfo {
+            is_default: d.is_default,
+            id: d.name.clone(),
+            name: d.name,
+            sample_rate: d.sample_rate,
+            channels: d.channels,
             exclusive_capable: false,
-        });
-    }
-    Ok(out)
+        })
+        .collect())
 }

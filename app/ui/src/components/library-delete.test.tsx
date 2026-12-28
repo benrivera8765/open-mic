@@ -37,6 +37,9 @@ const deletedRow = (title: RegExp) => qa(".deleted-song").find((e) => title.test
 const press = (k: string, target: EventTarget = window, extra: KeyboardEventInit = {}) =>
   target.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true, ...extra }));
 const dialog = () => q<HTMLDialogElement>("dialog.confirm");
+/** The dialog is up and its effect has run: focus is on Cancel and Escape is listened for
+ *  (on a busy PC that comes a moment after the dialog appears, D-298). */
+const asked = () => !!dialog() && !!document.activeElement?.classList.contains("confirm__cancel");
 const toasts = () => store.get().toasts.map((t) => t.text).join("\n");
 const libraryIds = async (api: MockApi) => (await api.libraryList()).songs.map((s) => s.song_id);
 
@@ -93,7 +96,7 @@ describe("deleting songs, jukebox look (skin on)", () => {
 
     // Cancel.
     strip(/Frère Jacques/)!.querySelector<HTMLButtonElement>(".library__trash")!.click();
-    await until(() => !!dialog());
+    await until(asked);
     expect(q(".confirm__title")!.textContent).toBe("Delete “Frère Jacques” (Traditional)?");
     expect(q(".confirm__body")!.textContent).toMatch(/^It moves to Deleted songs, where you can restore it or delete it for good\./);
     // Focus moves to Cancel in an effect after the dialog renders (later on a busy PC).
@@ -109,7 +112,7 @@ describe("deleting songs, jukebox look (skin on)", () => {
 
     // Escape.
     strip(/Frère Jacques/)!.querySelector<HTMLButtonElement>(".library__trash")!.click();
-    await until(() => !!dialog());
+    await until(asked);
     press("Escape", document.activeElement!);
     await until(() => !dialog());
     await wait();
@@ -119,7 +122,7 @@ describe("deleting songs, jukebox look (skin on)", () => {
 
     // Delete.
     strip(/Frère Jacques/)!.querySelector<HTMLButtonElement>(".library__trash")!.click();
-    await until(() => !!dialog());
+    await until(asked);
     q<HTMLButtonElement>(".confirm__ok")!.click();
     await until(() => !dialog() && qa(".library__strip").length === 5);
     expect(strip(/Frère Jacques/)).toBeUndefined();
@@ -142,7 +145,7 @@ describe("deleting songs, jukebox look (skin on)", () => {
     expect(strip(/Twinkle, Twinkle/)!.querySelector(".library__trash")).not.toBeNull();
     (document.activeElement as HTMLElement | null)?.blur();
     press("Delete");
-    await until(() => !!dialog());
+    await until(asked);
     expect(q(".confirm__title")!.textContent).toBe("Delete “Twinkle, Twinkle, Little Star” (Jane Taylor, 1806)?");
     expect(q(".confirm__note")!.textContent).toBe("It is playing now; it will stop.");
     q<HTMLButtonElement>(".confirm__ok")!.click();
@@ -170,7 +173,7 @@ describe("deleting songs, jukebox look (skin on)", () => {
     const card = strip(/Row, Row, Row/)!.querySelector<HTMLButtonElement>(".jk-strip")!;
     card.focus();
     press("Delete", card);
-    await until(() => !!dialog());
+    await until(asked);
     expect(q(".confirm__title")!.textContent).toBe("Delete “Row, Row, Row Your Boat” (Traditional, 1852)?");
     press("Escape", document.activeElement!);
     await until(() => !dialog());
@@ -178,7 +181,7 @@ describe("deleting songs, jukebox look (skin on)", () => {
     // The app's own shortcuts stay quiet while the dialog is open.
     card.focus();
     press("Delete", card);
-    await until(() => !!dialog());
+    await until(asked);
     press("]");
     press(" ");
     await wait();
@@ -216,7 +219,7 @@ describe("deleting songs, jukebox look (skin on)", () => {
     strip(/Mary Had/)!.querySelector<HTMLButtonElement>(".jk-strip")!.click();
     await wait();
     q<HTMLButtonElement>(".library__delete-ticked")!.click();
-    await until(() => !!dialog());
+    await until(asked);
     expect(q(".confirm__title")!.textContent).toBe("Delete 2 songs?");
     expect(q(".confirm__body")!.textContent).toMatch(/They move to Deleted songs, where you can restore them or delete them for good\./);
     expect(qa(".confirm__list li").map((li) => li.textContent)).toEqual(["Traditional - Frère Jacques", "Sarah Josepha Hale (1830) - Mary Had a Little Lamb"]);
@@ -236,7 +239,7 @@ describe("deleting songs, jukebox look (skin on)", () => {
     await wait();
     expect(q(".library__select-count")!.textContent).toBe("4 selected");
     press("Delete");
-    await until(() => !!dialog());
+    await until(asked);
     expect(q(".confirm__title")!.textContent).toBe("Delete 4 songs?");
     press("Escape", document.activeElement!);
     await until(() => !dialog());
@@ -287,7 +290,7 @@ describe("deleting songs, jukebox look (skin on)", () => {
     // Delete for good: asks, saying it cannot be undone; Cancel keeps it.
     const freeBefore = (await api.libraryList()).free_bytes;
     deletedRow(/Mary Had/)!.querySelector<HTMLButtonElement>(".deleted-song__purge")!.click();
-    await until(() => !!dialog());
+    await until(asked);
     expect(q(".confirm__title")!.textContent).toBe("Delete “Mary Had a Little Lamb” (Sarah Josepha Hale, 1830) for good?");
     expect(q(".confirm__body")!.textContent).toBe("This cannot be undone. The song file is removed from the drive, freeing 52.0 MB.");
     expect(q(".confirm__ok")!.textContent).toBe("Delete for good");
@@ -295,7 +298,7 @@ describe("deleting songs, jukebox look (skin on)", () => {
     await until(() => !dialog());
     expect(qa(".deleted-song")).toHaveLength(2);
     deletedRow(/Mary Had/)!.querySelector<HTMLButtonElement>(".deleted-song__purge")!.click();
-    await until(() => !!dialog());
+    await until(asked);
     q<HTMLButtonElement>(".confirm__ok")!.click();
     await until(() => !dialog() && qa(".deleted-song").length === 1);
     expect(toasts()).toMatch(/“Sarah Josepha Hale \(1830\) - Mary Had a Little Lamb” deleted for good \(52\.0 MB freed\)\./);
@@ -305,14 +308,14 @@ describe("deleting songs, jukebox look (skin on)", () => {
 
     // Empty Deleted songs: asks again; Cancel keeps everything.
     q<HTMLButtonElement>(".deleted__empty-all")!.click();
-    await until(() => !!dialog());
+    await until(asked);
     expect(q(".confirm__title")!.textContent).toBe("Empty Deleted songs?");
     expect(q(".confirm__body")!.textContent).toBe("This cannot be undone. The song in Deleted songs (74.9 MB) is deleted for good.");
     q<HTMLButtonElement>(".confirm__cancel")!.click();
     await until(() => !dialog());
     expect(qa(".deleted-song")).toHaveLength(1);
     q<HTMLButtonElement>(".deleted__empty-all")!.click();
-    await until(() => !!dialog());
+    await until(asked);
     q<HTMLButtonElement>(".confirm__ok")!.click();
     await until(() => !dialog() && qa(".deleted-song").length === 0);
     expect(text()).toMatch(/No deleted songs\./);
@@ -333,7 +336,7 @@ describe("deleting songs, plain look (skin off)", () => {
     expect(qa(".title-strip__row .library__trash")).toHaveLength(6);
     expect(row(/Frère Jacques/)!.querySelector(".library__trash")!.getAttribute("aria-label")).toBe("Delete Traditional - Frère Jacques");
     row(/Frère Jacques/)!.querySelector<HTMLButtonElement>(".library__trash")!.click();
-    await until(() => !!dialog());
+    await until(asked);
     expect(q(".confirm__ok")!.classList.contains("button--danger")).toBe(true);
     expect(document.activeElement?.classList.contains("confirm__cancel")).toBe(true);
     q<HTMLButtonElement>(".confirm__ok")!.click();
@@ -351,7 +354,7 @@ describe("deleting songs, plain look (skin off)", () => {
     expect(qa(".title-strip__check--on")).toHaveLength(2);
     expect(accessibilityProblems()).toEqual([]);
     q<HTMLButtonElement>(".library__delete-ticked")!.click();
-    await until(() => !!dialog());
+    await until(asked);
     expect(q(".confirm__title")!.textContent).toBe("Delete 2 songs?");
     q<HTMLButtonElement>(".confirm__ok")!.click();
     await until(() => !dialog() && qa(".title-strip").length === 3);
@@ -363,7 +366,7 @@ describe("deleting songs, plain look (skin off)", () => {
     deletedRow(/Frère Jacques/)!.querySelector<HTMLButtonElement>(".deleted-song__restore")!.click();
     await until(() => qa(".deleted-song").length === 2);
     deletedRow(/Mary Had/)!.querySelector<HTMLButtonElement>(".deleted-song__purge")!.click();
-    await until(() => !!dialog());
+    await until(asked);
     expect(q(".confirm__body")!.textContent).toMatch(/^This cannot be undone\./);
     q<HTMLButtonElement>(".confirm__ok")!.click();
     await until(() => !dialog() && qa(".deleted-song").length === 1);

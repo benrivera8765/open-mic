@@ -42,6 +42,8 @@ use std::thread::JoinHandle;
 use crate::shared::{now_ns, Shared};
 
 #[cfg(target_os = "macos")]
+pub(crate) mod coreaudio_hal;
+#[cfg(target_os = "macos")]
 pub mod coreaudio_out;
 pub mod null_out;
 #[cfg(windows)]
@@ -404,6 +406,13 @@ impl Filler {
     /// the device once this write is done (including `out`) plus the stream latency the
     /// device reports; the clock walks back that far from the end of `out`.
     pub fn fill(&mut self, out: &mut [f32], latency_frames: u32) {
+        self.fill_at(out, latency_frames, now_ns());
+    }
+
+    /// As [`Self::fill`], for a device that knows the time ([`now_ns`]) `latency_frames`
+    /// refers to better than "now": the null device's clock is its 10 ms grid, not the
+    /// moment its thread got to run.
+    pub fn fill_at(&mut self, out: &mut [f32], latency_frames: u32, clock_ns: u64) {
         let t0 = now_ns();
         let ch = self.channels;
         let frames = out.len() / ch;
@@ -559,15 +568,16 @@ impl Filler {
             && tap.active()
         {
             let ahead = latency_frames as i64 - frames as i64;
-            let dac_ns = (t0 as i64 + ahead * 1_000_000_000 / self.rate as i64).max(0) as u64;
+            let dac_ns = (clock_ns as i64 + ahead * 1_000_000_000 / self.rate as i64).max(0) as u64;
             let first = self.spans.position_back(frames as u64);
             tap.write(out, ch, self.rate as u32, dac_ns, first.map_or(self.generation, |p| p.1), first.map(|p| p.0));
         }
 
-        // Clock: the sample leaving the DAC now was written `latency_frames` ago.
+        // Clock: the sample leaving the DAC at `clock_ns` was written `latency_frames` ago
+        // (the same instant the tap's stamps count from).
         let s = &self.shared;
         if let Some((pos, generation)) = self.spans.position_back(latency_frames as u64) {
-            s.publish_dac(pos, generation);
+            s.publish_dac(pos, generation, clock_ns);
         }
         s.latency_frames.store(latency_frames, Relaxed);
         let mask = (1u64 << crate::shared::FILLER_SEG_BITS) - 1;
@@ -584,9 +594,7 @@ impl Filler {
             Relaxed,
         );
         s.callbacks.fetch_add(1, Relaxed);
-        let t1 = now_ns();
-        s.dac_ns.store(t1, Relaxed);
-        s.max_callback_ns.fetch_max(t1 - t0, Relaxed);
+        s.max_callback_ns.fetch_max(now_ns() - t0, Relaxed);
     }
 }
 

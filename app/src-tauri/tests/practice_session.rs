@@ -43,6 +43,11 @@ impl Drop for App {
     }
 }
 
+/// Where the app's executable sits under a portable root on this system.
+fn exe_in(root: &Path) -> PathBuf {
+    root.join(if cfg!(target_os = "macos") { "Mac/Jukeoke.app/Contents/MacOS/Jukeoke" } else { "Windows/Jukeoke.exe" })
+}
+
 /// A portable root with the generated demo song (40 s, with its melody guide added) and a
 /// core on the null output device.
 fn app(name: &str, with_guide: bool) -> App {
@@ -53,7 +58,7 @@ fn app(name: &str, with_guide: bool) -> App {
     if with_guide {
         jk_guide::add_to_song(&song, &jk_pitch::guide::GuideConfig::default(), &jk_guide::app_stamp("test", "0"), false).expect("guide");
     }
-    let exe = if cfg!(target_os = "macos") { root.join("Mac/Jukeoke.app/Contents/MacOS/Jukeoke") } else { root.join("Windows/Jukeoke.exe") };
+    let exe = exe_in(&root);
     let layout = DataLayout::detect(&exe, None, || None).unwrap();
     let engine = jk_engine::Engine::new(jk_engine::EngineConfig { device_id: Some("null:48000".into()), exclusive: false, master: 1.0 })
         .expect("engine on the null device");
@@ -439,7 +444,7 @@ fn playback_is_bit_identical_with_practice_on_and_off() {
         let song = root.join("Library").join(SONG);
         jk_engine::demo::make_demo_song(&song).unwrap();
         jk_guide::add_to_song(&song, &jk_pitch::guide::GuideConfig::default(), &jk_guide::app_stamp("test", "0"), false).unwrap();
-        let exe = root.join("Windows/Jukeoke.exe");
+        let exe = exe_in(&root);
         let layout = DataLayout::detect(&exe, None, || None).unwrap();
         let (engine, cap) = jk_engine::Engine::new_with_capture(48_000, false, 1.0).unwrap();
         let core = Core::new(CoreOptions {

@@ -30,10 +30,13 @@ use super::{DeviceFeed, Filler, OpenOutput, OutputRequest, StreamInfo};
 pub(crate) fn find_device(host: &cpal::Host, id: Option<&str>) -> Result<cpal::Device, String> {
     match id {
         None => host.default_output_device().ok_or_else(|| "no default output device".to_string()),
+        // By name first: `output_devices()` opens an audio unit on every device it passes,
+        // and one driver that does not answer would hold up the chosen one (D-298). An
+        // input can carry the same name as an output (a USB headset's two halves).
         Some(id) => host
-            .output_devices()
+            .devices()
             .map_err(|e| e.to_string())?
-            .find(|d| d.name().map(|n| n == id).unwrap_or(false))
+            .find(|d| d.name().is_ok_and(|n| n == id) && d.supports_output())
             .ok_or_else(|| format!("device {id} not found")),
     }
 }

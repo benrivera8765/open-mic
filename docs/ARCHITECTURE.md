@@ -145,7 +145,9 @@ PITCH BUS out + DRUM BUS out --> resampler (only if device rate != song rate)
   live drum bus, the same arithmetic as the real-time route, so the output is
   bit-identical for the same start point (tests/keycache.rs). Seeks start on the cached
   key when it is ready there, otherwise on the previous key, and move the renderer
-  there first. A missing cache block fades to the bypass before the gap (never seen in
+  there first. The worker waits for a feed that is behind the stems (as it waits for the
+  stems) while nothing of the segment has been heard or half the render-ahead is left, 2 s
+  at most (D-298). A missing cache block fades to the bypass before the gap (never seen in
   tests). Mixer levels: the drum level stays live; another level renders a new entry
   while the old mix plays (per-stem caches were rejected: shifting stems separately is
   not the same waveform as shifting the mix, residual about +1 dB, at 3x the CPU).
@@ -198,7 +200,9 @@ PITCH BUS out + DRUM BUS out --> resampler (only if device rate != song rate)
 - **Devices** (D-64). The output stream stays open from start-up until a device switch,
   playing silence when idle. Windows: WASAPI via the `wasapi` crate, shared mode at the
   device mix format, optional exclusive mode at the song rate. macOS: Core Audio via
-  `cpal` 0.16, device nominal rate. A `null` / `null:<rate>` device consumes audio in
+  `cpal` 0.16, device nominal rate; the device list is read from HAL properties only
+  (output/coreaudio_hal.rs), because cpal's own list opens an audio unit on every device
+  and one driver that does not answer held it up for 30 s a call (D-298). A `null` / `null:<rate>` device consumes audio in
   real time silently (tests, headless self-check). Opening tries the chosen device as
   asked, then in shared mode, then the default (exclusive, then shared), and reports
   `exclusive_unavailable` when it fell back. A missing device never fails start-up;

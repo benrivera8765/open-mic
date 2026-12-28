@@ -6,10 +6,16 @@ use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, Orde
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
 /// Monotonic nanoseconds since the first use of the engine (for timestamps).
 pub fn now_ns() -> u64 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// `t` on the clock of [`now_ns`] (0 for a time before the engine's first use).
+pub fn ns_at(t: Instant) -> u64 {
+    t.saturating_duration_since(*EPOCH.get_or_init(Instant::now)).as_nanos() as u64
 }
 
 /// An `f64` in an `AtomicU64`.
@@ -70,8 +76,8 @@ pub struct Shared {
     pub dac_pos: AtomicF64,
     /// Generation the DAC position belongs to (0 = nothing yet).
     pub dac_gen: AtomicU64,
-    /// Sequence counter over `dac_pos` + `dac_gen` (odd while the callback writes them),
-    /// so readers get a matching pair ([`Shared::publish_dac`], [`Shared::dac`]).
+    /// Sequence counter over `dac_pos`, `dac_ns` and `dac_gen` (odd while the callback writes them),
+    /// so readers get a matching set ([`Shared::publish_dac`], [`Shared::dac`]).
     pub dac_seq: AtomicU64,
     /// `now_ns()` of the last callback.
     pub dac_ns: AtomicU64,
@@ -145,6 +151,9 @@ pub struct Shared {
     pub key_route_tag: AtomicU64,
     pub key_pending_tag: AtomicU64,
     pub cache_misses: AtomicU64,
+    /// Set by a device that takes audio as fast as it is rendered (the null device's test
+    /// mode): there is no deadline, so the worker always waits for a key cache reader.
+    pub unpaced: AtomicBool,
     /// Test hook: the render worker's graph and the key renderer run this many times
     /// slower (x100; 100 or less = normal), simulating a slow computer.
     pub debug_slowdown_x100: AtomicU32,
@@ -169,28 +178,31 @@ impl Shared {
     }
 
     /// Device callback (the only writer): publish the song time and generation of the
-    /// sample leaving the DAC as one pair. Plain atomic stores (a sequence lock), so the
-    /// callback never waits.
-    pub fn publish_dac(&self, pos: f64, generation: u64) {
+    /// sample leaving the DAC at host time `ns` as one set. Plain atomic stores (a
+    /// sequence lock), so the callback never waits.
+    pub fn publish_dac(&self, pos: f64, generation: u64, ns: u64) {
         let s = self.dac_seq.load(Relaxed);
         self.dac_seq.store(s.wrapping_add(1), Relaxed);
         fence(Release);
         self.dac_pos.store(pos);
+        self.dac_ns.store(ns, Relaxed);
         self.dac_gen.store(generation, Release);
         self.dac_seq.store(s.wrapping_add(2), Release);
     }
 
-    /// The DAC position and the generation it belongs to, read as one pair (never a
-    /// position of one segment with the generation of another).
-    pub fn dac(&self) -> (f64, u64) {
+    /// The DAC position, the generation it belongs to and its host time, read as one set
+    /// (never a position of one segment with the generation, or of one callback with the
+    /// time, of another).
+    pub fn dac(&self) -> (f64, u64, u64) {
         loop {
             let s1 = self.dac_seq.load(Acquire);
             if s1 & 1 == 0 {
                 let pos = self.dac_pos.load();
                 let generation = self.dac_gen.load(Relaxed);
+                let ns = self.dac_ns.load(Relaxed);
                 fence(Acquire);
                 if self.dac_seq.load(Relaxed) == s1 {
-                    return (pos, generation);
+                    return (pos, generation, ns);
                 }
             }
             std::hint::spin_loop();

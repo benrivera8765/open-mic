@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use jk_dsp::{render, RenderOptions, StemsRef};
-use jk_engine::{Engine, EngineEvent, ExportFormat, MixParams, PlaybackState};
+use jk_engine::{now_ns, Engine, EngineEvent, ExportFormat, MixParams, PlaybackState};
 
 fn tmp_dir() -> PathBuf {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jk-engine-tests");
@@ -261,21 +261,43 @@ fn pause_resume_and_position() {
     engine.load(&song, MixParams::default()).unwrap();
     engine.seek(10.0);
     assert!((engine.snapshot().position_s - 10.0).abs() < 1e-9, "position = seek target while paused");
-    engine.play();
-    std::thread::sleep(Duration::from_millis(600));
-    let s1 = engine.snapshot();
-    assert_eq!(s1.state, PlaybackState::Playing);
-    assert!(s1.position_s > 10.2 && s1.position_s < 10.7, "position after 0.6 s: {}", s1.position_s);
+    // The position follows the device's clock exactly and never runs ahead of the wall
+    // clock. Judged by the clock's own stamps (`position_ns`), not by the time asked of
+    // `sleep`: a busy machine overshoots that (the macOS runner slept 0.4 s for 0.3 s), and
+    // the null device's thread, woken late, first catches up with its 10 ms grid (at most
+    // 0.2 s), so the first sound may be stamped up to that much before `play` (D-298).
+    const PERIOD_S: f64 = 0.01;
+    const CATCH_UP_S: f64 = 0.2;
+    // Play for about `ms` from `from`; returns the last snapshot.
+    let play_and_check = |from: f64, ms: u64| {
+        let t0 = now_ns();
+        engine.play();
+        wait_for(5.0, "the position moves", || engine.snapshot().position_s > from);
+        let a = engine.snapshot();
+        std::thread::sleep(Duration::from_millis(ms));
+        let b = engine.snapshot();
+        let t1 = now_ns();
+        assert_eq!(b.state, PlaybackState::Playing);
+        let (moved, clock) = (b.position_s - a.position_s, (b.position_ns - a.position_ns) as f64 / 1e9);
+        println!("measured: {from:.3} -> {:.3} s in {:.3} s; between two snapshots {moved:.4} s of song in {clock:.4} s of the device's clock", b.position_s, (t1 - t0) as f64 / 1e9);
+        assert!(moved > ms as f64 / 2000.0, "only {moved} s played in {ms} ms");
+        assert!((moved - clock).abs() < 1e-4, "{moved} s of song in {clock} s of the device's clock");
+        assert!(b.position_ns <= t1, "the position's time is in the future: {} > {t1}", b.position_ns);
+        // When the first sound left: not before `play`, but for the catching up.
+        let started = b.position_ns as f64 / 1e9 - (b.position_s - from);
+        assert!(started >= t0 as f64 / 1e9 - CATCH_UP_S - PERIOD_S, "the position ran ahead: {from} -> {} in {} s", b.position_s, (t1 - t0) as f64 / 1e9);
+        b
+    };
+    let s1 = play_and_check(10.0, 600);
+    assert!(s1.position_s > 10.2);
     engine.pause();
     std::thread::sleep(Duration::from_millis(200));
     let p1 = engine.snapshot().position_s;
     std::thread::sleep(Duration::from_millis(300));
     let p2 = engine.snapshot().position_s;
     assert_eq!(p1, p2, "position holds while paused");
-    engine.play();
-    std::thread::sleep(Duration::from_millis(300));
-    let p3 = engine.snapshot().position_s;
-    assert!(p3 > p2 + 0.15 && p3 < p2 + 0.4, "resumes from the pause point: {p2} -> {p3}");
+    let p3 = play_and_check(p2, 300).position_s;
+    assert!(p3 > p2 + 0.15, "resumes from the pause point: {p2} -> {p3}");
     assert_eq!(engine.diagnostics().underruns, 0);
 }
 
@@ -303,18 +325,22 @@ fn device_loss_pauses_and_play_reopens() {
     let ev = engine.events();
     engine.load(&song, MixParams::default()).unwrap();
     engine.play();
-    std::thread::sleep(Duration::from_millis(400));
+    // By what was played, not by a fixed sleep: a busy machine starts later (D-298).
+    wait_for(10.0, "playing", || engine.snapshot().position_s > 0.2);
     engine.debug_simulate_device_loss();
     wait_for(5.0, "pause after device loss", || engine.snapshot().state == PlaybackState::Paused);
     let pos = engine.snapshot().position_s;
-    assert!(pos > 0.1, "position kept: {pos}");
+    assert!(pos > 0.2, "position kept: {pos}");
     let events: Vec<EngineEvent> = ev.try_iter().collect();
     assert!(events.contains(&EngineEvent::DeviceLost));
     engine.play();
-    std::thread::sleep(Duration::from_millis(400));
+    let t = Instant::now();
+    wait_for(10.0, "playing on after the loss", || engine.snapshot().position_s > pos + 0.1);
     let s = engine.snapshot();
+    let el = t.elapsed().as_secs_f64();
     assert_eq!(s.state, PlaybackState::Playing);
-    assert!(s.position_s > pos + 0.1, "plays on from {pos}: {}", s.position_s);
+    // The null device may first catch up with at most 0.2 s of its grid.
+    assert!(s.position_s < pos + el + 0.25, "plays on from {pos}: {} after {el:.3} s", s.position_s);
 }
 
 #[test]
@@ -324,14 +350,18 @@ fn set_device_switches_and_keeps_position() {
     engine.load(&song, MixParams::default()).unwrap();
     engine.seek(20.0);
     engine.play();
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for(10.0, "playing", || engine.snapshot().position_s > 20.2);
+    let t = Instant::now();
+    let before = engine.snapshot().position_s;
     engine.set_device(Some("null:48000"), false).unwrap();
     let s = engine.snapshot();
     assert_eq!(s.state, PlaybackState::Playing);
     assert_eq!(s.device.as_ref().unwrap().sample_rate, 48_000);
-    std::thread::sleep(Duration::from_millis(300));
+    let after = engine.snapshot().position_s;
+    wait_for(10.0, "playing on the new device", || engine.snapshot().position_s > before + 0.1);
     let p = engine.snapshot().position_s;
-    assert!(p > 20.3 && p < 21.0, "position continues across the switch: {p}");
+    let el = t.elapsed().as_secs_f64();
+    assert!(after > before - 0.1 && p < before + el + 0.25, "position continues across the switch: {before} -> {after} -> {p} in {el:.3} s");
 }
 
 #[test]
